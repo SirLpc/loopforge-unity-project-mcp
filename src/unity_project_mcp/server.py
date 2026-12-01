@@ -28,13 +28,17 @@ from .models import json_bytes
 from .project import Project
 from .refresh import RefreshingProject
 from .security import ensure_no_links, normalize_path
-from .textfiles import TEXT_EXTENSIONS
+from .textfiles import TEXT_EXTENSIONS, UNITY_YAML_EXTENSIONS
 
 
 LOGGER = logging.getLogger(__name__)
 AUTH_PATTERN = re.compile(rb"[A-Za-z0-9._~+/-]+=*")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 PathParam = Annotated[str, Field(min_length=1, max_length=1024)]
+SerializedAssetPath = Annotated[PathParam, Field(
+    description="Forward Unity YAML formats: " + ", ".join(sorted(UNITY_YAML_EXTENSIONS))
+    + ". Reverse accepts assets with tracked Unity .meta files.",
+)]
 SourcePathParam = Annotated[PathParam | None, Field(
     description="Reverse only. An authorized repository-relative file or directory in the Unity project's Assets or Packages.",
 )]
@@ -43,7 +47,8 @@ CommitParam = Annotated[str, Field(max_length=64)]
 CursorParam = Annotated[str, Field(max_length=64)]
 ExtensionsParam = Annotated[list[Annotated[str, Field(max_length=25)]], Field(max_length=32)]
 CodeExtensionsParam = Annotated[ExtensionsParam | None, Field(
-    description="Defaults to .cs. Supported text extensions: " + ", ".join(sorted(TEXT_EXTENSIONS)),
+    description="Directory searches default to .cs. A single file infers its format. "
+    "Supported text extensions: " + ", ".join(sorted(TEXT_EXTENSIONS)),
 )]
 
 
@@ -144,7 +149,10 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
     async def search_files(query: QueryParam, extensions: ExtensionsParam | None = None, path: PathParam | None = None,
                            limit: int | None = None, cursor: CursorParam | None = None,
                            expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Find tracked filenames or paths by case-insensitive literal substring. Use next_cursor to paginate."""
+        """Find tracked filenames or paths by case-insensitive literal substring, including binary assets.
+
+        Use next_cursor to paginate. Check a binary asset's .meta text for its GUID and import settings.
+        """
         return await invoke("search_files", query=query, extensions=extensions, path=path, limit=limit,
                             cursor=cursor, expected_commit=expected_commit)
 
@@ -154,7 +162,8 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
                           expected_commit: CommitParam | None = None) -> CallToolResult:
         """Literal code search with line numbers and up to 5 surrounding lines on each side.
 
-        Searches C# by default. Specify extensions to search other text files, including .anim and .controller.
+        Directory searches default to C#. Specify extensions and a focused directory for other formats.
+        When targeting one file, extensions can be omitted. PDF and Excel use read_document.
         """
         return await invoke("search_code", query=query, path=path, extensions=extensions, case_sensitive=case_sensitive,
                             context_lines=context_lines, limit=limit, expected_commit=expected_commit)
@@ -162,8 +171,23 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
     @mcp.tool(annotations=READ_ONLY)
     async def read_file(path: PathParam, start_line: int = 1, end_line: int | None = None,
                         expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Read a bounded, 1-based inclusive line range from an authorized text file, including .anim and .controller."""
+        """Read a bounded, 1-based inclusive line range from authorized source, config, docs, Unity text assets or .meta files.
+
+        Use read_document for PDF, XLSX or binary Apple plist. Use .meta for binary asset import settings.
+        """
         return await invoke("read_file", path=path, start_line=start_line, end_line=end_line, expected_commit=expected_commit)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def read_document(path: PathParam, start: int = 1, limit: ResultLimitParam = None,
+                            sheet: Annotated[str | None, Field(max_length=31)] = None,
+                            expected_commit: CommitParam | None = None) -> CallToolResult:
+        """Read PDF text by 1-based page, XLSX by worksheet row, or binary Apple plist by key entry.
+
+        Use meta.next_start to continue. XLSX defaults to the first sheet and reports the available sheet
+        names. PDF extracts existing text. For an XML plist, use read_file.
+        """
+        return await invoke("read_document", path=path, start=start, limit=limit, sheet=sheet,
+                            expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def find_references(symbol: QueryParam, path: PathParam | None = None, limit: int | None = None,
@@ -183,13 +207,14 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
         return await invoke("find_asset_by_guid", guid=guid, expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
-    async def get_asset_references(path: PathParam, direction: Literal["forward", "reverse"] = "forward",
+    async def get_asset_references(path: SerializedAssetPath, direction: Literal["forward", "reverse"] = "forward",
                                    limit: ResultLimitParam = None, expected_commit: CommitParam | None = None,
                                    source_path: SourcePathParam = None) -> CallToolResult:
         """Inspect Unity YAML GUID/FileID dependencies or find serialized candidates pointing to an asset's GUID.
 
-        Forward accepts .prefab, .unity, .asset, .anim, and .controller. Reverse searches .prefab, .unity, and .asset
-        by default. Provide source_path in reverse mode to scope the search and include .anim and .controller.
+        Forward accepts Unity text YAML assets such as scenes, prefabs, animation, materials, Timeline, lighting,
+        import presets and sprite atlases. Reverse searches .prefab, .unity, and .asset by default.
+        Provide source_path in reverse mode to include other Unity YAML types within that file or directory.
         """
         return await invoke("get_asset_references", path=path, direction=direction, limit=limit,
                             expected_commit=expected_commit, source_path=source_path)

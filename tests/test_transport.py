@@ -17,7 +17,8 @@ from mcp.client.streamable_http import streamable_http_client
 
 
 TOKEN = "test-token-only-available-to-mcp"
-P0 = {"get_project_info", "list_directory", "search_files", "search_code", "read_file", "find_references", "get_packages"}
+P0 = {"get_project_info", "list_directory", "search_files", "search_code", "read_file", "read_document",
+      "find_references", "get_packages"}
 P1 = {"find_asset_by_guid", "get_asset_references", "get_git_log", "get_git_diff", "get_assembly_info"}
 
 

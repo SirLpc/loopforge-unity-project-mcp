@@ -11,6 +11,10 @@
 | `COMMIT_MISMATCH` | 获取最新 `get_project_info`，用新 SHA 重查技术方案涉及的证据 |
 | `PATH_NOT_ALLOWED` / `FILE_NOT_FOUND` | 检查仓库相对路径、授权范围、敏感名称、Git 跟踪状态和 NTFS 重解析点 |
 | `FILE_TOO_LARGE` / `OUTPUT_LIMIT` | 缩小检索范围，并调整请求行数、上下文或结果数量。管理员可评估是否调整 TOML 限制 |
+| `DOCUMENT_REQUIRED` | 用 `read_document` 读取 PDF、XLSX 或二进制 Apple plist |
+| `INVALID_DOCUMENT` / `PDF_ENCRYPTED` | 核对文件是否为受支持的有效文档。加密 PDF 需提供获准查询的无密码版本 |
+| `SHEET_NOT_FOUND` / PDF `no_extractable_text` | 从默认 XLSX 读取结果的 `meta.sheets` 查工作表名。PDF 若只有扫描图片，需要可供查询的 OCR 文本稿 |
+| 文档行 `truncated` / `meta.sheets_truncated` | 响应限制可能截短 PDF 文本、单元格列表或工作表名单。用 `meta.next_start` 继续读取，已知表名可直接传给 `sheet` |
 | `BINARY_FILE` / `GIT_LFS_POINTER` | 用文本 Meta、代码或其他已授权文件继续分析。服务读取提交中记录的 LFS Pointer 并显式返回其状态 |
 | `SEARCH_TIMEOUT` / `SERVER_BUSY` | 为查询提供更具体的目录、扩展名和关键词。必要时核对 Git、存储和限额配置 |
 | `INDEX_BUILDING` | 第一个资源查询正在准备外部 GUID 索引，稍后重试 |

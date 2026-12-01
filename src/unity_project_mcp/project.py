@@ -11,23 +11,26 @@ from time import monotonic
 
 from .assets import Assets
 from .config import DEFAULT_FOLDERS, Settings, executable
+from .documents import DOCUMENT_EXTENSIONS, PLIST_MAGIC, read_document
 from .errors import ProjectError
 from .git import Baseline, Entry, Git
 from .history import History
 from .models import Page, Pagination, json_bytes
 from .process import QUERY_DEADLINE
 from .security import PathPolicy, ensure_no_links, normalize_path
-from .textfiles import TEXT_EXTENSIONS, clip, decode_text, json_object, package_rows, redact_package_json, text_lines
+from .textfiles import TEXT_EXTENSIONS, clip, decode_text, is_text_path, json_object, package_rows, redact_package_json, text_lines
 
 
 LOGGER = logging.getLogger(__name__)
 P0_TOOLS = frozenset({
-    "get_project_info", "list_directory", "search_files", "search_code", "read_file", "find_references", "get_packages",
+    "get_project_info", "list_directory", "search_files", "search_code", "read_file", "read_document",
+    "find_references", "get_packages",
 })
 ASSET_TOOLS = frozenset({"find_asset_by_guid", "get_asset_references", "get_assembly_info"})
 HISTORY_TOOLS = frozenset({"get_git_log", "get_git_diff"})
 TOOL_NAMES = P0_TOOLS | ASSET_TOOLS | HISTORY_TOOLS
 SEARCH_TOOLS = HISTORY_TOOLS | {"search_files", "search_code", "find_references", "list_directory"}
+CSHARP_EXTENSIONS = frozenset({".cs"})
 
 
 def literal(value: str) -> str:
@@ -252,9 +255,17 @@ class Project:
 
     def text(self, entry: Entry, *, deadline: float | None = None) -> str:
         ensure_no_links(self.repository_root, entry.path)
-        if PurePosixPath(entry.path.casefold()).suffix not in TEXT_EXTENSIONS:
-            raise ProjectError("BINARY_FILE", "The file extension is outside the supported text types")
-        return decode_text(self.git.blob(entry, deadline=deadline))
+        suffix = PurePosixPath(entry.path.casefold()).suffix
+        if suffix in DOCUMENT_EXTENSIONS:
+            raise ProjectError("DOCUMENT_REQUIRED", "Use read_document for PDF or XLSX content")
+        if not is_text_path(entry.path):
+            meta = entry.path + ".meta"
+            hint = " Read its tracked .meta file for the Unity import settings and GUID." if meta.casefold() in self.files else ""
+            raise ProjectError("BINARY_FILE", "The filename is outside the supported text types." + hint)
+        raw = self.git.blob(entry, deadline=deadline)
+        if suffix == ".plist" and raw.startswith(PLIST_MAGIC):
+            raise ProjectError("DOCUMENT_REQUIRED", "Use read_document for a binary plist")
+        return decode_text(raw)
 
     def _public_text(self, entry: Entry, *, deadline: float | None = None) -> str:
         return self._redact_file_text(entry, self.text(entry, deadline=deadline))
@@ -342,6 +353,9 @@ class Project:
         page.truncated |= any(row["truncated"] for row in page.data)
         return page
 
+    def read_document(self, path: str, start: int = 1, limit: int | None = None, sheet: str | None = None) -> Page:
+        return read_document(self, path, start, limit, sheet)
+
     def _line(self, number: int, text: str, *, group_size: int = 1) -> dict:
         # Reserve space for metadata, line numbers and JSON escaping.
         maximum = min(4096, max(16, (self.limits.max_response_bytes - 700) // (3 * group_size)))
@@ -353,21 +367,25 @@ class Project:
 
     def search_code(self, query: str, path: str | None = None, extensions: list[str] | None = None,
                     case_sensitive: bool = False, context_lines: int = 0, limit: int | None = None) -> Page:
-        extensions_set = suffixes(extensions) if extensions is not None else frozenset({".cs"})
-        if not extensions_set or not extensions_set <= TEXT_EXTENSIONS or not 0 <= context_lines <= 5:
+        extensions_set = suffixes(extensions) if extensions is not None else None
+        if not 0 <= context_lines <= 5 or (
+            extensions_set is not None and (not extensions_set or not extensions_set <= TEXT_EXTENSIONS)
+        ):
             raise ProjectError("INVALID_ARGUMENT", "Use supported text extensions and at most 5 context lines")
         return self.matches(query, path, extensions_set, case_sensitive, context_lines, limit)
 
     def find_references(self, symbol: str, path: str | None = None, limit: int | None = None) -> Page:
         if not re.fullmatch(r"[^\W\d]\w{0,127}", symbol):
             raise ProjectError("INVALID_ARGUMENT", "Use a single identifier as the symbol")
-        page = self.matches(symbol, path, frozenset({".cs"}), True, 0, limit, symbol=True)
+        page = self.matches(symbol, path, CSHARP_EXTENSIONS, True, 0, limit, symbol=True)
         page.details["analysis"] = "text_candidates"
         return page
 
-    def matches(self, query: str, path: str | None, extensions: frozenset[str], case_sensitive: bool,
+    def matches(self, query: str, path: str | None, extensions: frozenset[str] | None, case_sensitive: bool,
                 context: int, limit: int | None, *, symbol: bool = False, deadline: float | None = None) -> Page:
         query, scope, limit = literal(query), self._scope(path), self._limit(limit)
+        if extensions is None:
+            extensions = frozenset() if scope in self.files else CSHARP_EXTENSIONS
         scan_deadline = self._search_deadline()
         deadline = min(deadline, scan_deadline) if deadline is not None else scan_deadline
         word = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if symbol else None

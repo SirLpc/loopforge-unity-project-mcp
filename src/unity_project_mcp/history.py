@@ -1,7 +1,6 @@
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -9,7 +8,7 @@ from .errors import ProjectError
 from .git import REGULAR_MODES, SHA
 from .models import Page, json_bytes
 from .security import ensure_no_links, normalize_path, within
-from .textfiles import TEXT_EXTENSIONS, clip, decode_text, redact_package_json, redact_urls
+from .textfiles import clip, decode_text, is_text_path, redact_package_json, redact_urls
 
 if TYPE_CHECKING:
     from .project import Project
@@ -103,7 +102,7 @@ class History:
         return page
 
     def _kind(self, change: Change, deadline: float) -> str:
-        if PurePosixPath(change.path.casefold()).suffix not in TEXT_EXTENSIONS:
+        if not is_text_path(change.path):
             return "binary_or_unsupported"
         for oid in (change.old, change.new):
             if oid is None:

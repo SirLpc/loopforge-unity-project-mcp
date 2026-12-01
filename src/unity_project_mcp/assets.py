@@ -15,7 +15,7 @@ from .errors import ProjectError
 from .git import Entry
 from .models import Page, json_bytes
 from .security import ensure_no_links, is_reparse, within
-from .textfiles import decode_text, json_object
+from .textfiles import UNITY_YAML_EXTENSIONS, decode_text, json_object
 
 if TYPE_CHECKING:
     from .project import Project
@@ -27,8 +27,9 @@ OBJECT_ID = re.compile(r"^--- !u!\d+ &(-?\d{1,20})(?:[ \t]|$)", re.M)
 FLOW_REFERENCE = re.compile(r"^[ \t]*(?:-[ \t]*)?(?:[\w.-]+[ \t]*:[ \t]*)?\{([^{}]{1,1024})\}", re.M)
 FILE_ID = re.compile(r"-?\d{1,20}\Z", re.ASCII)
 DEFAULT_REVERSE_TYPES = frozenset({".prefab", ".unity", ".asset"})
-SERIALIZED_TYPES = DEFAULT_REVERSE_TYPES | {".anim", ".controller"}
-SERIALIZATION_HINT = "Use a Unity YAML text serialized .prefab, .unity, .asset, .anim, or .controller file"
+SERIALIZATION_HINT = (
+    "Use a Unity YAML text serialized file. Supported extensions are " + ", ".join(sorted(UNITY_YAML_EXTENSIONS)) + "."
+)
 ASSEMBLY_TYPES = frozenset({".asmdef", ".asmref"})
 BUILTINS = {f"0000000000000000{letter}000000000000000" for letter in ("d", "e", "f")}
 ZERO_GUID = "0" * 32
@@ -211,7 +212,7 @@ class Assets:
             return self._reverse(entry, limit, source_path)
         if direction != "forward":
             raise ProjectError("INVALID_ARGUMENT", "direction must be forward or reverse")
-        if PurePosixPath(entry.path.casefold()).suffix not in SERIALIZED_TYPES:
+        if PurePosixPath(entry.path.casefold()).suffix not in UNITY_YAML_EXTENSIONS:
             raise ProjectError("UNSUPPORTED_SERIALIZATION", SERIALIZATION_HINT)
         text = project.text(entry)
         if not unity_yaml(text):
@@ -258,7 +259,7 @@ class Assets:
             if source_path is None:
                 raise ProjectError("FILE_NOT_FOUND", "source_path is absent from the baseline index")
             ensure_no_links(project.repository_root, source_path)
-            entries = project._files_in(scope, SERIALIZED_TYPES)
+            entries = project._files_in(scope, UNITY_YAML_EXTENSIONS)
         meta = project.entry(asset.path + ".meta")
         match = META_GUID.search(project.text(meta))
         if not match or match[1].lower() == ZERO_GUID:

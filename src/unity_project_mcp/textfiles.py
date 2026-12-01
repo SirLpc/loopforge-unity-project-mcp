@@ -2,15 +2,33 @@ import codecs
 import json
 import re
 from collections.abc import Iterator
+from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 from .errors import ProjectError
 
 
-TEXT_EXTENSIONS = frozenset({
-    ".cs", ".py", ".asmdef", ".asmref", ".json", ".xml", ".yaml", ".yml", ".txt", ".md",
-    ".shader", ".hlsl", ".cginc", ".compute", ".uss", ".uxml", ".prefab", ".unity", ".asset", ".meta",
-    ".anim", ".controller",
+UNITY_YAML_EXTENSIONS = frozenset({
+    ".anim", ".asset", ".controller", ".curves", ".lighting", ".mask", ".mat", ".mixer", ".overridecontroller",
+    ".physicmaterial", ".physicsmaterial2d", ".playable", ".prefab", ".preset", ".rendertexture", ".scenetemplate",
+    ".shadervariants", ".signal", ".spriteatlas", ".spriteatlasv2", ".terrainlayer", ".unity",
+})
+TEXT_EXTENSIONS = UNITY_YAML_EXTENSIONS | frozenset({
+    # Unity text assets, import data, shaders, UI and WebGL.
+    ".asmdef", ".asmref", ".cg", ".cginc", ".compute", ".glsl", ".glslinc", ".haptic", ".hlsl", ".inputactions",
+    ".jslib", ".meta", ".shader", ".shadergraph", ".shadersubgraph", ".uss", ".uxml",
+    # Managed and native source, scripting and build files.
+    ".bat", ".c", ".cc", ".cmake", ".cmd", ".cpp", ".cs", ".csproj", ".gradle", ".h", ".hpp", ".java", ".js",
+    ".kt", ".kts", ".lua", ".m", ".mm", ".modulemap", ".pbxproj", ".plist", ".properties", ".proto", ".ps1", ".py",
+    ".rb", ".rsp", ".sh", ".sln", ".swift", ".template", ".tmpl", ".ts", ".tt", ".xcconfig",
+    # Documents, structured data and package metadata.
+    "._pth", ".cfg", ".config", ".css", ".csv", ".htm", ".html", ".info", ".ini", ".json", ".markdown", ".md",
+    ".pth", ".rst", ".svg", ".toml", ".tsv", ".txt", ".typed", ".xml", ".yaml", ".yml",
+})
+TEXT_FILENAMES = frozenset({
+    ".gitattributes", ".gitignore", ".npmignore", "authors", "changelog", "changes", "contributing", "copying",
+    "credits", "dockerfile", "gnumakefile", "installer", "licence", "license", "makefile", "metadata",
+    "notice", "podfile", "readme", "record", "third-party-notices", "thirdpartynotices", "wheel",
 })
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
 URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
@@ -18,6 +36,11 @@ SCP_URL = re.compile(r"(?:[^\s\"'<>/:]+@)?[a-zA-Z0-9.-]+:[^\s\"'<>]+\.git(?:[?#]
 JSON_STRING = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*"')
 PACKAGE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,149}\Z")
 PACKAGE_SOURCES = {"registry", "builtin", "embedded", "local", "git", "tarball", "local-tarball"}
+
+
+def is_text_path(path: str) -> bool:
+    name = PurePosixPath(path.casefold())
+    return name.suffix in TEXT_EXTENSIONS or name.name in TEXT_FILENAMES
 
 
 def decode_text(raw: bytes) -> str:

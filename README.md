@@ -48,8 +48,9 @@ $env:UNITY_MCP_TOKEN = .\.venv\Scripts\python.exe -c "import secrets; print(secr
 | `get_project_info` | 取得 Unity 版本、当前分支、完整提交、提交时间和授权范围 |
 | `list_directory` | 查询授权目录树，深度 1 至 3，支持 `cursor` |
 | `search_files` | 按字面路径或文件名检索，支持扩展名和 `cursor` |
-| `search_code` | 查找字面量及上下文，默认搜索 C#，可显式指定文本扩展名 |
-| `read_file` | 按 1-based 闭区间读取文本，使用 `next_line` 继续 |
+| `search_code` | 查找字面量及上下文，指定单文件时自动选格式，指定目录时默认 C# |
+| `read_file` | 按 1-based 闭区间读取源代码、配置、文档和 Unity 文本资源，使用 `next_line` 继续 |
+| `read_document` | 分页读取 PDF 文本、XLSX 工作表、二进制 Apple plist，使用 `meta.next_start` 继续 |
 | `find_references` | 查找 C# 标识符的文本候选，包括声明和注释 |
 | `get_packages` | 读取 manifest 与锁文件，返回脱敏依赖信息 |
 | `find_asset_by_guid` | 用 GUID 查找受授权的 `.meta` 和资源路径 |
@@ -57,6 +58,10 @@ $env:UNITY_MCP_TOKEN = .\.venv\Scripts\python.exe -c "import secrets; print(secr
 | `get_git_log` | 按权限和路径查询基线历史，默认 10 条，最多 50 条 |
 | `get_git_diff` | 使用两个完整提交 SHA 查询授权路径的有界差异 |
 | `get_assembly_info` | 读取 `.asmdef` 和 `.asmref`，解析名称与 GUID 引用 |
+
+目录内查找非 C# 内容时，传入具体的 `path` 和 `extensions`。可查范围涵盖动画、场景、Prefab、材质、音频混音器、Timeline、图集等 Unity 文本序列化资源，以及 Shader Graph、Input Actions、UXML/USS、原生插件源码、项目配置和文档。对 Unity YAML 可查询正向引用，通过 `source_path` 限定反向查询范围也可覆盖这些格式。对贴图、模型、音频、插件等二进制资源，可用 `search_files` 定位文件、读取 `.meta` 查看导入设置，或用 GUID 查询使用位置。
+
+PDF 按 1-based 页码读取已有文本。XLSX 按 1-based 工作表行号读取，默认第一张表，`meta.sheets` 列出可传给 `sheet` 的名字。公式单元格优先返回文件中的缓存值，缺少缓存时返回公式文本。二进制 Apple plist 按顶层键值分段，XML plist 可直接按行读取。
 
 调用先取 `get_project_info`，再将返回的 `commit` 作为 `expected_commit` 传给后续工具。路径使用仓库相对形式，如 `client/Assets/Scripts/InventoryManager.cs`。响应包含 `success`、`commit`、`data` 和 `meta`。`meta` 提供结果数、是否截断、下一页和耗时。失败返回 `error.code`，并设置 MCP 的 `isError`。
 

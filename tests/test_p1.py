@@ -155,6 +155,51 @@ def test_forward_asset_reference_error_explains_supported_text_formats(asset_pro
     assert ".anim" in result["error"]["message"] and ".controller" in result["error"]["message"]
 
 
+@pytest.fixture
+def expanded_asset_project(settings, reference, asset_project):
+    from unity_project_mcp.project import Project
+
+    paths = {
+        "client/Assets/Materials/Example.Mat": "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n",
+        "client/Assets/Materials/Levels.mixer": "%YAML 1.1\n--- !u!241 &24100000\nAudioMixerController:\n",
+        "client/Assets/Materials/Trees.spriteatlasv2": "%YAML 1.1\n--- !u!638013454 &1\nSpriteAtlasAsset:\n",
+        "client/Assets/Materials/Character.overridecontroller": "%YAML 1.1\n--- !u!221 &1\nAnimatorOverrideController:\n",
+        "client/Assets/Materials/Plain.mat": "Material:\n",
+        "client/Assets/Materials/Ground.shadergraph": "{\"name\": \"Graph\"}\n",
+    }
+    for rel, content in paths.items():
+        target = reference / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{content}  m_Target: {{fileID: 11500000, guid: {SCRIPT}, type: 3}}\n",
+                          encoding="utf-8", newline="\n")
+    git(reference, "add", "--", *paths)
+    git(reference, "commit", "-qm", "Add more Unity asset formats")
+    return Project(settings)
+
+
+@pytest.mark.parametrize("name", ["Example.Mat", "Levels.mixer", "Trees.spriteatlasv2", "Character.overridecontroller"])
+def test_forward_asset_references_accept_expanded_unity_yaml_formats(expanded_asset_project, name):
+    path = f"client/Assets/Materials/{name}"
+    hit, = invoke(expanded_asset_project, "get_asset_references", path=path.upper())["data"]
+    assert (hit["path"], hit["line"], hit["asset_path"]) == (path, 4, SCRIPT_PATH)
+
+
+def test_scoped_reverse_search_includes_expanded_unity_yaml_formats(expanded_asset_project):
+    arguments = {"path": SCRIPT_PATH, "direction": "reverse"}
+    scoped = invoke(expanded_asset_project, "get_asset_references", source_path="client/Assets/Materials", **arguments)
+    assert {row["path"].rsplit("/", 1)[1] for row in scoped["data"]} == {
+        "Example.Mat", "Levels.mixer", "Trees.spriteatlasv2", "Character.overridecontroller",
+    }
+    assert scoped["meta"]["skipped_files"] == 1
+    assert [row["path"] for row in invoke(expanded_asset_project, "get_asset_references", **arguments)["data"]] == [STORE]
+
+
+def test_expanded_asset_extension_requires_unity_yaml_header(expanded_asset_project):
+    result = expanded_asset_project.invoke("get_asset_references", path="client/Assets/Materials/Plain.mat")
+    assert result["error"]["code"] == "UNSUPPORTED_SERIALIZATION"
+    assert "Could not identify Unity text serialization" in result["error"]["message"]
+
+
 def test_reverse_asset_references_use_serialization_candidates(asset_project):
     rows = invoke(asset_project, "get_asset_references", path=SCRIPT_PATH, direction="reverse")["data"]
     hit, = rows
@@ -236,6 +281,28 @@ def test_git_history_and_diff_do_not_expose_denied_paths(settings, reference):
     assert invoke(project, "get_git_diff", from_commit=initial, to_commit=project.commit, max_lines=2)["meta"]["truncated"]
     assert project.invoke("get_git_diff", from_commit="HEAD~1", to_commit=project.commit)["error"]["code"] == "INVALID_COMMIT"
     assert project.invoke("get_git_log", path="client/Assets/.env.local")["error"]["code"] == "PATH_NOT_ALLOWED"
+
+
+@pytest.mark.parametrize(("name", "kind"), [
+    ("Actions.inputactions", "text"), ("ReadMe", "text"), ("Example.mat", "text"),
+    ("UnknownFile", "binary_or_unsupported"), ("Binary.plist", "binary_file"),
+])
+def test_git_diff_uses_supported_text_formats(settings, reference, name, kind):
+    from unity_project_mcp.project import Project
+
+    initial = git(reference, "rev-parse", "HEAD")
+    path = f"client/Assets/{name}"
+    content = b"bplist00\x00\xff" if name == "Binary.plist" else b"added format fixture\n"
+    (reference / path).write_bytes(content)
+    git(reference, "add", "--", path)
+    git(reference, "commit", "-qm", "Add fixture format")
+    project = Project(settings)
+    diff, = invoke(project, "get_git_diff", from_commit=initial, to_commit=project.commit, path=path)["data"]
+    assert diff["kind"] == kind
+    if kind == "text":
+        assert "+added format fixture" in diff["patch"]
+    else:
+        assert diff["patch"] == ""
 
 
 def test_history_supports_deleted_and_dash_prefixed_file(settings, reference):

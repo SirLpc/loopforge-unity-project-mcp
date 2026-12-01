@@ -147,6 +147,68 @@ def test_code_search_is_literal_and_scoped(project):
     assert call(project, "search_code", query="café", path="client/Assets")["data"][0]["path"] == "client/Assets/direct.cs"
 
 
+@pytest.fixture
+def text_format_project(settings, reference):
+    from unity_project_mcp.project import Project
+
+    files = {
+        "Actions.inputactions": b'{"name":"FormatFixture"}\n',
+        "Surface.SHADERGRAPH": b'{"name":"FormatFixture"}\n',
+        "Web.jslib": b"// FormatFixture\n",
+        "Metadata._pth": b"# FormatFixture\n",
+        "ReadMe": "FormatFixture\r\n".encode("utf-16"),
+        "LICENSE": b"FormatFixture\n",
+        "UnknownFile": b"FormatFixture\n",
+        ".unknown": b"FormatFixture\n",
+        "Binary.plist": b"bplist00\x00\xff",
+        "Pointer.shadergraph": b"version https://git-lfs.github.com/spec/v1\n",
+        "credentials.inputactions": b"FormatFixture\n",
+    }
+    for name, content in files.items():
+        (reference / "client/Assets" / name).write_bytes(content)
+    git(reference, "add", "--", *(f"client/Assets/{name}" for name in files))
+    git(reference, "commit", "-qm", "Add text format fixtures")
+    return Project(settings)
+
+
+@pytest.mark.parametrize("name", ["Actions.inputactions", "Surface.SHADERGRAPH", "Web.jslib", "Metadata._pth",
+                                  "ReadMe", "LICENSE"])
+def test_read_and_single_file_search_accept_supported_text_formats(text_format_project, name):
+    path = f"CLIENT/assets/{name.lower()}"
+    read = call(text_format_project, "read_file", path=path)
+    assert read["success"], read
+    assert "FormatFixture" in read["data"][0]["text"]
+    result = call(text_format_project, "search_code", path=path, query="FormatFixture")
+    assert result["success"], result
+    assert [(row["path"], row["line"]) for row in result["data"]] == [(f"client/Assets/{name}", 1)]
+
+
+def test_directory_search_accepts_explicit_text_formats_and_defaults_to_cs(text_format_project):
+    arguments = {"path": "client/Assets", "query": "FormatFixture"}
+    default = call(text_format_project, "search_code", **arguments)
+    assert default["success"] and default["data"] == []
+    result = call(text_format_project, "search_code", extensions=["INPUTACTIONS", ".ShaderGraph", "jslib"], **arguments)
+    assert result["success"], result
+    assert {row["path"] for row in result["data"]} == {
+        "client/Assets/Actions.inputactions", "client/Assets/Surface.SHADERGRAPH", "client/Assets/Web.jslib",
+    }
+    assert result["meta"]["skipped_files"] == 1
+    mismatched = call(text_format_project, "search_code", path="client/Assets/Actions.inputactions",
+                      query="FormatFixture", extensions=["cs"])
+    assert mismatched["success"] and mismatched["data"] == []
+
+
+@pytest.mark.parametrize(("name", "code"), [
+    ("UnknownFile", "BINARY_FILE"), (".unknown", "BINARY_FILE"), ("Binary.plist", "DOCUMENT_REQUIRED"),
+    ("Pointer.shadergraph", "GIT_LFS_POINTER"), ("credentials.inputactions", "PATH_NOT_ALLOWED"),
+])
+def test_text_format_support_preserves_path_and_content_checks(text_format_project, name, code):
+    path = f"client/Assets/{name}"
+    assert call(text_format_project, "read_file", path=path)["error"]["code"] == code
+    result = call(text_format_project, "search_code", path=path, query="FormatFixture")
+    assert not result["success"] and result["error"]["code"] == code
+
+
 @pytest.mark.parametrize("path", ["client/Assets/direct.cs", "client/Assets"])
 def test_code_search_uses_full_unicode_casefold(project, path):
     result = call(project, "search_code", query="STRASSE", path=path)
