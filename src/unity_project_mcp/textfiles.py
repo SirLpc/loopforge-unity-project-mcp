@@ -8,7 +8,7 @@ from .errors import ProjectError
 
 
 TEXT_EXTENSIONS = frozenset({
-    ".cs", ".asmdef", ".asmref", ".json", ".xml", ".yaml", ".yml", ".txt", ".md",
+    ".cs", ".py", ".asmdef", ".asmref", ".json", ".xml", ".yaml", ".yml", ".txt", ".md",
     ".shader", ".hlsl", ".cginc", ".compute", ".uss", ".uxml", ".prefab", ".unity", ".asset", ".meta",
 })
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")

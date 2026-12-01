@@ -300,3 +300,23 @@ def test_git_object_store_cannot_redirect_outside_reference(settings, reference,
         pytest.skip("This Windows account or filesystem cannot create junctions")
     with pytest.raises(ProjectError, match="reparse"):
         Project(settings)
+
+
+def test_directory_search_batches_authorized_blob_reads(project, monkeypatch):
+    git_calls = []
+    run = project.git.run
+
+    def record(*args, **kwargs):
+        if args[0] in {"grep", "cat-file"}:
+            git_calls.append((args[:2], kwargs.get("input_bytes", b"")))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(project.git, "run", record)
+    result = call(project, "search_code", query="café", path="client/Assets")
+    assert result["success"]
+    assert [(row["path"], row["line"]) for row in result["data"]] == [("client/Assets/direct.cs", 1)]
+    assert [command for command, _ in git_calls] == [("cat-file", "--batch")]
+    assert set(git_calls[0][1].decode("ascii").splitlines()) == {
+        entry.oid for entry in project.files.values() if entry.path.startswith("client/Assets/")
+        and entry.path.endswith(".cs")
+    }

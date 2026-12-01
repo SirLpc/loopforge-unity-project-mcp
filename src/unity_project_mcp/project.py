@@ -232,7 +232,9 @@ class Project:
         return decode_text(self.git.blob(entry, deadline=deadline))
 
     def _public_text(self, entry: Entry, *, deadline: float | None = None) -> str:
-        text = self.text(entry, deadline=deadline)
+        return self._redact_file_text(entry, self.text(entry, deadline=deadline))
+
+    def _redact_file_text(self, entry: Entry, text: str) -> str:
         if entry.path.casefold() in {self.manifest_path.casefold(), self.lock_path.casefold()}:
             return redact_package_json(text)
         return text
@@ -364,25 +366,32 @@ class Project:
                         raise ProjectError("SEARCH_ERROR", "Ripgrep could not search the requested file")
                 return
 
-            def candidate_paths() -> Iterator[str]:
+            def eligible_entries() -> Iterator[Entry]:
                 nonlocal skipped
                 for entry in self._files_in(scope, extensions):
                     if monotonic() >= deadline:
                         raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
                     if entry.size <= self.limits.max_text_file_bytes:
-                        yield entry.path
+                        yield entry
                     else:
                         skipped += 1
 
-            for path in self.git.grep_files(query, self.commit, candidate_paths(), case_sensitive=case_sensitive,
-                                            deadline=deadline):
-                entry = self.files[path.casefold()]
+            # Pass authorized object IDs over stdin. Listing literal paths in
+            # argv forced repeated Git tree searches on Windows.
+            for entry, raw in self.git.blobs(eligible_entries(), deadline=deadline):
+                if monotonic() >= deadline:
+                    raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
                 try:
-                    yield entry, self._public_text(entry, deadline=deadline)
+                    text = decode_text(raw)
                 except ProjectError as exc:
                     if exc.code not in {"BINARY_FILE", "GIT_LFS_POINTER"}:
                         raise
                     skipped += 1
+                    continue
+                text = self._redact_file_text(entry, text)
+                if needle in (text if case_sensitive else text.casefold()):
+                    ensure_no_links(self.repository_root, entry.path)
+                    yield entry, text
 
         def rows() -> Iterator[dict]:
             nonlocal clipped
