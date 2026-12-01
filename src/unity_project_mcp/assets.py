@@ -201,6 +201,12 @@ class Assets:
         page.truncated |= bool(self._skipped)
         return page
 
+    def get_unity_asset_objects(self, path: str, object_path: str | None = None, file_id: str | None = None,
+                                limit: int | None = None, cursor: str | None = None) -> Page:
+        from .serialized_objects import read_asset_objects
+
+        return read_asset_objects(self, path, object_path, file_id, limit, cursor)
+
     def get_asset_references(self, path: str, direction: str = "forward", limit: int | None = None,
                              source_path: str | None = None) -> Page:
         project = self.project

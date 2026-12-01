@@ -27,10 +27,10 @@ P0_TOOLS = frozenset({
     "get_project_info", "list_directory", "search_files", "search_code", "read_file", "read_document",
     "find_references", "get_packages", "search_project",
 })
-ASSET_TOOLS = frozenset({"find_asset_by_guid", "get_asset_references", "get_assembly_info"})
+ASSET_TOOLS = frozenset({"find_asset_by_guid", "get_asset_references", "get_assembly_info", "get_unity_asset_objects"})
 HISTORY_TOOLS = frozenset({"get_git_log", "get_git_diff"})
 TOOL_NAMES = P0_TOOLS | ASSET_TOOLS | HISTORY_TOOLS
-PINNED_TOOLS = frozenset({"search_project"})
+PINNED_TOOLS = frozenset({"search_project", "get_unity_asset_objects"})
 SEARCH_TOOLS = HISTORY_TOOLS | {"search_files", "search_code", "find_references", "list_directory", "search_project"}
 CSHARP_EXTENSIONS = frozenset({".cs"})
 

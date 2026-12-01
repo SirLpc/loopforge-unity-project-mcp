@@ -20,7 +20,7 @@ TOKEN = "test-token-only-available-to-mcp"
 P0 = {"get_project_info", "list_directory", "search_files", "search_code", "read_file", "read_document",
       "find_references", "get_packages"}
 P1 = {"find_asset_by_guid", "get_asset_references", "get_git_log", "get_git_diff", "get_assembly_info"}
-P2 = {"search_project"}
+P2 = {"search_project", "get_unity_asset_objects"}
 
 
 @pytest.fixture
@@ -155,6 +155,16 @@ def test_real_mcp_client_discovers_and_calls_tools(live_service):
                     assert not overview.is_error
                     assert json.loads(overview.content[0].text) == overview.structured_content
                     assert overview.structured_content["data"][0]["match"] == "declaration_candidate"
+                    objects = await session.call_tool("get_unity_asset_objects", {
+                        "path": "client/Assets/Prefabs/Store.prefab", "expected_commit": commit,
+                    })
+                    assert not objects.is_error
+                    assert json.loads(objects.content[0].text) == objects.structured_content
+                    assert objects.structured_content["data"][0]["file_id"] == "1"
+                    denied = await session.call_tool("get_unity_asset_objects", {
+                        "path": "client/Assets/.env.local", "expected_commit": commit,
+                    })
+                    assert denied.is_error and denied.structured_content["error"]["code"] == "PATH_NOT_ALLOWED"
                     hits = await session.call_tool("search_files", {"query": "Inventory", "expected_commit": commit})
                     assert not hits.is_error and hits.structured_content["data"][0]["path"].startswith("client/")
                     result = await session.call_tool("read_file", {

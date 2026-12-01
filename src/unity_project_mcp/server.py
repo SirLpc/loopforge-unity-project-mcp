@@ -226,6 +226,19 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
         return await invoke("find_asset_by_guid", guid=guid, expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
+    async def get_unity_asset_objects(path: PathParam, expected_commit: CommitParam, object_path: PathParam | None = None,
+                                      file_id: Annotated[str, Field(pattern=r"^-?[0-9]{1,20}$")] | None = None,
+                                      limit: ResultLimitParam = None, cursor: CursorParam | None = None) -> CallToolResult:
+        """Read GameObjects, component bindings and persistent listeners in a text scene or Prefab.
+
+        Pass the commit from get_project_info. List objects with neither selector. Use object_path
+        such as Canvas/Button or a decimal string file_id to read details. Duplicate object paths
+        return the candidates and their IDs. Use meta.next_cursor to continue the same selection.
+        """
+        return await invoke("get_unity_asset_objects", path=path, expected_commit=expected_commit,
+                            object_path=object_path, file_id=file_id, limit=limit, cursor=cursor)
+
+    @mcp.tool(annotations=READ_ONLY)
     async def get_asset_references(path: SerializedAssetPath, direction: Literal["forward", "reverse"] = "forward",
                                    limit: ResultLimitParam = None, expected_commit: CommitParam | None = None,
                                    source_path: SourcePathParam = None) -> CallToolResult:
