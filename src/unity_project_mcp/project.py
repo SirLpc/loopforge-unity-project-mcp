@@ -17,6 +17,7 @@ from .git import Baseline, Entry, Git
 from .history import History
 from .models import Page, Pagination, json_bytes
 from .process import QUERY_DEADLINE
+from .project_search import SearchKind, search_project
 from .security import PathPolicy, ensure_no_links, normalize_path
 from .textfiles import TEXT_EXTENSIONS, clip, decode_text, is_text_path, json_object, package_rows, redact_package_json, text_lines
 
@@ -24,12 +25,13 @@ from .textfiles import TEXT_EXTENSIONS, clip, decode_text, is_text_path, json_ob
 LOGGER = logging.getLogger(__name__)
 P0_TOOLS = frozenset({
     "get_project_info", "list_directory", "search_files", "search_code", "read_file", "read_document",
-    "find_references", "get_packages",
+    "find_references", "get_packages", "search_project",
 })
 ASSET_TOOLS = frozenset({"find_asset_by_guid", "get_asset_references", "get_assembly_info"})
 HISTORY_TOOLS = frozenset({"get_git_log", "get_git_diff"})
 TOOL_NAMES = P0_TOOLS | ASSET_TOOLS | HISTORY_TOOLS
-SEARCH_TOOLS = HISTORY_TOOLS | {"search_files", "search_code", "find_references", "list_directory"}
+PINNED_TOOLS = frozenset({"search_project"})
+SEARCH_TOOLS = HISTORY_TOOLS | {"search_files", "search_code", "find_references", "list_directory", "search_project"}
 CSHARP_EXTENSIONS = frozenset({".cs"})
 
 
@@ -162,12 +164,14 @@ class Project:
         try:
             if name not in TOOL_NAMES:
                 raise ProjectError("INVALID_ARGUMENT", "Unknown project tool")
+            if name in PINNED_TOOLS and not expected_commit:
+                raise ProjectError("INVALID_ARGUMENT", "Pass expected_commit from get_project_info")
             self.verify()
             if expected_commit is not None and expected_commit.casefold() != self.commit:
                 raise ProjectError("COMMIT_MISMATCH", "expected_commit does not match the service baseline")
             service = self.assets if name in ASSET_TOOLS else self.history if name in HISTORY_TOOLS else self
             query = getattr(service, name)
-            partial_search = name in {"search_code", "find_references"} or (
+            partial_search = name in {"search_project", "search_code", "find_references"} or (
                 name == "get_asset_references" and arguments.get("direction") == "reverse"
             )
             if partial_search:
@@ -352,6 +356,10 @@ class Project:
                             next_line=last_line + 1 if last_line is not None and page.truncated else None)
         page.truncated |= any(row["truncated"] for row in page.data)
         return page
+
+    def search_project(self, query: str, path: str | None = None, kinds: list[SearchKind] | None = None,
+                       limit: int | None = None, cursor: str | None = None) -> Page:
+        return search_project(self, literal(query), path, kinds, limit, cursor)
 
     def read_document(self, path: str, start: int = 1, limit: int | None = None, sheet: str | None = None) -> Page:
         return read_document(self, path, start, limit, sheet)

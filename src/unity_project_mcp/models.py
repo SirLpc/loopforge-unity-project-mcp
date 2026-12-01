@@ -31,17 +31,20 @@ class Pagination:
         message = json_bytes([self.commit, binding, offset])
         return hmac.new(self.secret, message, hashlib.sha256).hexdigest()[:32]
 
+    def offset(self, binding: Any, cursor: str | None) -> int:
+        if cursor is None:
+            return 0
+        before, _, signature = cursor.partition(".")
+        if not (before.isascii() and before.isdecimal() and len(before) <= 9 and signature.isascii()
+                and hmac.compare_digest(signature, self._signature(binding, int(before)))):
+            raise ProjectError("INVALID_CURSOR", "Cursor does not match this query and service baseline")
+        return int(before)
+
     def page(
         self, rows: Iterable[dict], limit: int, *, binding: Any = None, cursor: str | None = None,
         partial_on_timeout: bool = False,
     ) -> Page:
-        offset = 0
-        if cursor is not None:
-            before, _, signature = cursor.partition(".")
-            if not (before.isascii() and before.isdecimal() and len(before) <= 9 and signature.isascii()
-                    and hmac.compare_digest(signature, self._signature(binding, int(before)))):
-                raise ProjectError("INVALID_CURSOR", "Cursor does not match this query and service baseline")
-            offset = int(before)
+        offset = self.offset(binding, cursor)
         results = Page()
         used = 384
         try:

@@ -26,6 +26,7 @@ from .errors import ProjectError
 from .git import Git
 from .models import json_bytes
 from .project import Project
+from .project_search import SearchKind
 from .refresh import RefreshingProject
 from .security import ensure_no_links, normalize_path
 from .textfiles import TEXT_EXTENSIONS, UNITY_YAML_EXTENSIONS
@@ -155,6 +156,19 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
         """
         return await invoke("search_files", query=query, extensions=extensions, path=path, limit=limit,
                             cursor=cursor, expected_commit=expected_commit)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def search_project(query: QueryParam, expected_commit: CommitParam, path: PathParam | None = None,
+                             kinds: Annotated[list[SearchKind], Field(min_length=1, max_length=5)] | None = None,
+                             limit: ResultLimitParam = None, cursor: CursorParam | None = None) -> CallToolResult:
+        """Find Unity definitions, configuration, test entry points, docs and file paths for a literal term.
+
+        Start with get_project_info and pass its commit. Filter kinds or path to narrow the search.
+        C# declarations are candidates. Verify relevant lines using read_file. Serialized settings
+        in text .asset files are searchable. Use meta.next_cursor to continue a complete ranking.
+        """
+        return await invoke("search_project", query=query, expected_commit=expected_commit, path=path,
+                            kinds=kinds, limit=limit, cursor=cursor)
 
     @mcp.tool(annotations=READ_ONLY)
     async def search_code(query: QueryParam, path: PathParam | None = None, extensions: CodeExtensionsParam = None,

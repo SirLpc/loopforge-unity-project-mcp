@@ -20,6 +20,7 @@ TOKEN = "test-token-only-available-to-mcp"
 P0 = {"get_project_info", "list_directory", "search_files", "search_code", "read_file", "read_document",
       "find_references", "get_packages"}
 P1 = {"find_asset_by_guid", "get_asset_references", "get_git_log", "get_git_diff", "get_assembly_info"}
+P2 = {"search_project"}
 
 
 @pytest.fixture
@@ -138,13 +139,22 @@ def test_real_mcp_client_discovers_and_calls_tools(live_service):
                 async with ClientSession(read, write, read_timeout_seconds=15) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    assert {tool.name for tool in tools} == P0 | P1
+                    assert {tool.name for tool in tools} == P0 | P1 | P2
                     assert all(tool.annotations and tool.annotations.read_only_hint for tool in tools)
                     project_info = await session.call_tool("get_project_info")
                     assert not project_info.is_error
                     commit = project_info.structured_content["commit"]
                     assert len(commit) == 40
                     assert json.loads(project_info.content[0].text) == project_info.structured_content
+                    for tool in tools:
+                        if tool.name in P2:
+                            assert "expected_commit" in tool.input_schema["required"]
+                    overview = await session.call_tool("search_project", {
+                        "query": "InventoryManager", "expected_commit": commit,
+                    })
+                    assert not overview.is_error
+                    assert json.loads(overview.content[0].text) == overview.structured_content
+                    assert overview.structured_content["data"][0]["match"] == "declaration_candidate"
                     hits = await session.call_tool("search_files", {"query": "Inventory", "expected_commit": commit})
                     assert not hits.is_error and hits.structured_content["data"][0]["path"].startswith("client/")
                     result = await session.call_tool("read_file", {
@@ -164,7 +174,7 @@ def test_real_mcp_client_discovers_and_calls_tools(live_service):
         [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/smoke-test.py"), "--url", url],
         env={**os.environ, "UNITY_MCP_TOKEN": TOKEN}, capture_output=True, text=True, timeout=30, check=True,
     )
-    assert set(json.loads(smoke.stdout)["tools"]) == P0 | P1
+    assert set(json.loads(smoke.stdout)["tools"]) == P0 | P1 | P2
     logged = log.read_text(encoding="utf-8")
     assert "tool=read_file" in logged and "error=COMMIT_MISMATCH" in logged
     assert TOKEN not in logged and "InventoryManager" not in logged and "void Sell" not in logged
