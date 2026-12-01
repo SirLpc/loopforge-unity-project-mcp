@@ -16,7 +16,8 @@ if TYPE_CHECKING:
 
 
 HEADER = re.compile(r"--- !u!([0-9]+) &(-?[0-9]{1,20})(?:[ \t]+(stripped))?[ \t]*\Z")
-MEMBER = re.compile(r"^( *)(- +)?([^\W\d][\w.-]*):(?:[ \t]*(.*))?$")
+MEMBER = re.compile(r"""^( *)(- +)?("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^\s:#][^:]*?):(?=[ \t]|$)[ \t]*(.*)$""")
+BLOCK_SCALAR = re.compile(r"[|>][0-9+-]{0,2}(?:[ \t]+#.*)?\Z")
 ASSET_EXTENSIONS = frozenset({".prefab", ".unity"})
 TRANSFORMS = frozenset({4, 224})
 OBJECTS = frozenset({1, 1001})
@@ -33,6 +34,7 @@ class Member:
     indent: int
     item: bool
     line: int
+    opaque: bool = False
 
 
 @dataclass
@@ -55,6 +57,25 @@ def _check_deadline() -> None:
         raise ProjectError("SEARCH_TIMEOUT", "Asset inspection exceeded its time limit")
 
 
+def _scalar_span(lines: list[tuple[int, str]], index: int, value: str, key_indent: int) -> tuple[str, int, bool]:
+    opaque = BLOCK_SCALAR.fullmatch(value.strip()) is not None
+    parts = [value]
+    blank_lines = 0
+    while index < len(lines):
+        _check_deadline()
+        line = lines[index][1]
+        stripped = line.strip()
+        if not stripped:
+            blank_lines += 1
+        elif len(line) - len(line.lstrip(" ")) <= key_indent:
+            break
+        elif not opaque:
+            parts.extend(("\n" * blank_lines if blank_lines else " ", stripped))
+            blank_lines = 0
+        index += 1
+    return "".join(parts), index, opaque
+
+
 def _members(lines: list[tuple[int, str]]):
     index = 0
     while index < len(lines):
@@ -64,21 +85,14 @@ def _members(lines: list[tuple[int, str]]):
         match = MEMBER.fullmatch(line)
         if not match:
             continue
-        indent, item, key, value = len(match[1]), bool(match[2]), match[3], match[4] or ""
-        if value.startswith("{") and "}" not in value:
-            # Unity wraps PPtrs across indented continuation lines.
-            end = index
-            combined = value
-            while end < len(lines) and len(combined) <= 1024:
-                continuation = lines[end][1]
-                if len(continuation) - len(continuation.lstrip(" ")) <= indent:
-                    break
-                combined += " " + continuation.strip()
-                end += 1
-                if "}" in combined:
-                    value, index = combined, end
-                    break
-        yield Member(key, value, indent, item, number)
+        indent, item = len(match[1]), bool(match[2])
+        key, value = _unquote(match[3].strip()), match[4]
+        opaque = False
+        if value:
+            # An inline value owns its indented continuation lines, including
+            # wrapped PPtrs and plain strings. Block scalars remain opaque.
+            value, index, opaque = _scalar_span(lines, index, value, indent + len(match[2] or ""))
+        yield Member(key, value, indent, item, number, opaque)
 
 
 def _load_sections(block: Block, lines: list[tuple[int, str]]) -> None:
@@ -125,10 +139,7 @@ def _blocks(text: str) -> dict[str, Block]:
     return blocks
 
 
-def _scalar(member: Member | None) -> str | None:
-    if member is None or not member.value:
-        return None
-    value = member.value.strip()
+def _unquote(value: str) -> str:
     if value.startswith("'") and value.endswith("'"):
         return value[1:-1].replace("''", "'")
     if value.startswith('"'):
@@ -139,6 +150,12 @@ def _scalar(member: Member | None) -> str | None:
         except ValueError:
             pass
     return value
+
+
+def _scalar(member: Member | None) -> str | None:
+    if member is None or not member.value or member.opaque:
+        return None
+    return _unquote(member.value.strip())
 
 
 def _flag(member: Member | None) -> bool | None:
@@ -375,7 +392,8 @@ class ObjectQuery:
                 continue
             name = section[0].key
             if calls.value == "[]":
-                yield self._row(block, "field", calls.line, field=name, value=[], status="serialized_empty_calls")
+                yield self._row(block, "field", calls.line, field=name, value=[], status="serialized_empty_calls",
+                                event_id=event_id)
                 continue
             for item in _items(_contents(section, index + 1)):
                 method = item.get("m_MethodName")
@@ -389,9 +407,15 @@ class ObjectQuery:
 
     def _fields(self, block: Block):
         for name, section in block.sections.items():
-            yield from self._events(block, section)
             member = section[0]
-            if name in BOOKKEEPING or not member.value:
+            if member.opaque:
+                yield self._row(block, "field", member.line, field=name, value=None, truncated=True,
+                                status="multiline_scalar_requires_read_file")
+                continue
+            if not member.value:
+                yield from self._events(block, section)
+                continue
+            if name in BOOKKEEPING:
                 continue
             if reference := _reference(member):
                 yield self._row(block, "field", member.line, field=name, reference=self._target(reference))

@@ -150,6 +150,60 @@ def test_component_script_fields_and_persistent_listener(object_project):
     assert empty["value"] == [] and empty["line"] == PREFAB.splitlines().index("      m_Calls: []") + 1
 
 
+def test_serialized_scalar_content_cannot_be_reported_as_an_event(settings, reference):
+    expanded = PREFAB.replace("  m_Interactable: 0\n", """
+  m_Interactable: 0
+  m_Text: The purchase confirmation message is long enough to wrap
+    in the serialized UI.
+  example: |
+    m_PersistentCalls:
+      m_Calls:
+      - m_Target: {fileID: 22}
+        m_MethodName: FakeExample
+        m_CallState: 2
+  m_EditorClassIdentifier:
+  <OnBuy>k__BackingField:
+    m_PersistentCalls:
+      m_Calls:
+      - m_Target: {fileID: 22}
+        m_MethodName: BackingFieldCallback
+        m_CallState: 2
+  "a: quoted key":
+    m_PersistentCalls:
+      m_Calls:
+      - m_Target: {fileID: 22}
+        m_MethodName: QuotedKeyCallback
+        m_CallState: 2
+""")
+    commit_assets(reference, {PREFAB_PATH: expanded})
+    result = inspect(Project(settings), file_id="9007199254740993", limit=100)
+    assert result["success"], result
+    rows = result["data"]
+    text = next(row for row in rows if row["kind"] == "field" and row["field"] == "m_Text")
+    assert text["value"] == "The purchase confirmation message is long enough to wrap in the serialized UI."
+    literal = next(row for row in rows if row["kind"] == "field" and row["field"] == "example")
+    assert literal["status"] == "multiline_scalar_requires_read_file" and literal["truncated"]
+    events = [(row["field"], row["method_name"]) for row in rows if row["kind"] == "event_listener"]
+    assert events == [
+        ("<OnBuy>k__BackingField", "BackingFieldCallback"), ("a: quoted key", "QuotedKeyCallback"),
+        ("m_OnClick", "OnBuy"), ("m_Delegates", "OnPointerClick"),
+    ]
+
+
+def test_empty_persistent_listener_is_attached_to_its_event_id(settings, reference):
+    expanded = PREFAB.replace("  - eventID: 4\n", """  - eventID: 5
+    callback:
+      m_PersistentCalls:
+        m_Calls: []
+  - eventID: 4
+""")
+    commit_assets(reference, {PREFAB_PATH: expanded})
+    rows = inspect(Project(settings), file_id="9007199254740993")["data"]
+    empty = next(row for row in rows if row.get("field") == "m_Delegates" and row["kind"] == "field")
+    listener = next(row for row in rows if row.get("field") == "m_Delegates" and row["kind"] == "event_listener")
+    assert (empty["event_id"], empty["value"], listener["event_id"]) == ("5", [], "4")
+
+
 SCENE_PATH = "client/Assets/Scenes/Shop.unity"
 SOURCE_PATH = "client/Assets/Prefabs/Source.prefab"
 OTHER_PATH = "client/Assets/Prefabs/Other.prefab"

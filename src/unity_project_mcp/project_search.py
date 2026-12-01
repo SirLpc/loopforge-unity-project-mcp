@@ -1,5 +1,6 @@
 import heapq
 import re
+from itertools import repeat
 from operator import itemgetter
 from pathlib import PurePosixPath
 from time import monotonic
@@ -29,6 +30,12 @@ TYPE_DECLARATION = re.compile(
     r"(?:(?:public|internal|protected|private|file|new|unsafe|static|abstract|sealed|partial|readonly|ref)[ \t]+)*"
     r"(?:class|struct|interface|enum|record(?:[ \t]+(?:class|struct))?)[ \t]+(?P<name>@?[^\W\d]\w*)"
 )
+NON_CODE_START = re.compile(r"""//|/\*|\$?@"|@\$"|(?P<raw>"{3,})|["']""")
+VERBATIM_STRING = re.compile(r'(?:""|[^"])*(?:"|\Z)')
+QUOTED_LITERALS = {
+    '"': re.compile(r'(?:\\[^\n]|[^"\\\n])*"?'),
+    "'": re.compile(r"(?:\\[^\n]|[^'\\\n])*'?"),
+}
 
 
 def _content_kinds(path: PurePosixPath, settings_dir: PurePosixPath, selected: tuple[str, ...]) -> set[str]:
@@ -42,15 +49,29 @@ def _content_kinds(path: PurePosixPath, settings_dir: PurePosixPath, selected: t
     return kinds.intersection(selected)
 
 
-def _without_leading_comment(line: str, in_comment: bool) -> tuple[str, bool]:
-    line = line.lstrip()
-    while in_comment or line.startswith("/*"):
-        end = line.find("*/", 0 if in_comment else 2)
-        if end < 0:
-            return "", True
-        line = line[end + 2:].lstrip()
-        in_comment = False
-    return line, False
+def _code_text(text: str, deadline: float) -> str:
+    """Mask comment and string spans while keeping declaration line numbers."""
+    parts = []
+    start = 0
+    while marker := NON_CODE_START.search(text, start):
+        _check_deadline(deadline)
+        parts.append(text[start:marker.start()])
+        token = marker[0]
+        if token == "//":
+            end = text.find("\n", marker.end())
+        elif token == "/*" or marker["raw"]:
+            delimiter = "*/" if token == "/*" else token
+            end = text.find(delimiter, marker.end())
+            if end >= 0:
+                end += len(delimiter)
+        elif token in QUOTED_LITERALS:
+            end = QUOTED_LITERALS[token].match(text, marker.end()).end()
+        else:
+            end = VERBATIM_STRING.match(text, marker.end()).end()
+        start = len(text) if end < 0 else end
+        parts.append(" " + "\n" * text.count("\n", marker.start(), start) + " ")
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def _ranked_text_rows(project: "Project", entry: "Entry", text: str, kinds: set[str],
@@ -64,17 +85,15 @@ def _ranked_text_rows(project: "Project", entry: "Entry", text: str, kinds: set[
                 or test_path.name.endswith(("tests.cs", "test.cs")) or TEST_ATTRIBUTE.search(text)):
             kinds.remove("test")
     best = {}
-    in_comment = False
-    for number, line in enumerate(text_lines(text), 1):
+    code_lines = text_lines(_code_text(text, deadline)) if "definition" in kinds else repeat("")
+    for number, (line, code) in enumerate(zip(text_lines(text), code_lines), 1):
         _check_deadline(deadline)
-        if "definition" in kinds:
-            code, in_comment = _without_leading_comment(line, in_comment)
         folded = line.casefold()
         if needle not in folded:
             continue
         for kind in kinds:
             if kind == "definition":
-                declaration = TYPE_DECLARATION.match(code)
+                declaration = TYPE_DECLARATION.match(code.lstrip())
                 if not declaration:
                     continue
                 identifier = declaration["name"].lstrip("@").casefold()

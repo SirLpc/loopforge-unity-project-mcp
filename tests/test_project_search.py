@@ -9,7 +9,14 @@ from unity_project_mcp.project import Project
 def searchable_project(settings, reference):
     additions = {
         "client/Assets/Scripts/Comments.cs": (
-            "// class InventoryManager {}\n/*\nclass InventoryManager {}\n*/\n"
+            "// class InventoryManager {}\n"
+            "public class Existing {} /* unused example:\n"
+            "public class InventoryManager {}\n*/\n"
+        ),
+        "client/Assets/Scripts/Strings.cs": (
+            'class Strings {\nconst string Verbatim = @"example\n'
+            'class InventoryManager {}\n";\n'
+            'const string Raw = """\nclass InventoryManager {}\n""";\n}\n'
         ),
         "client/Assets/Tests/EditMode/InventoryManagerTests.cs": (
             "class InventoryManagerTests {\n    void UsesInventoryManager() {}\n}\n"
@@ -39,7 +46,7 @@ def test_search_project_ranks_and_paginates(searchable_project):
     assert (rows[0]["kind"], rows[0]["match"], rows[0]["path"], rows[0]["line"]) == (
         "definition", "declaration_candidate", "client/Assets/Scripts/InventoryManager.cs", 2,
     )
-    assert not any(row["path"].endswith("/Comments.cs") for row in rows)
+    assert not any(row["path"].endswith(("/Comments.cs", "/Strings.cs")) for row in rows)
     tests = search(searchable_project, "InventoryManager", kinds=["test"])
     assert [(row["kind"], row["path"]) for row in tests["data"]] == [
         ("test", "client/Assets/Tests/EditMode/InventoryManagerTests.cs"),
