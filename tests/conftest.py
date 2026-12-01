@@ -15,8 +15,8 @@ def git(root, *args, check=True):
 
 @pytest.fixture
 def reference(tmp_path):
-    if not shutil.which("git") or not shutil.which("rg"):
-        pytest.fail("The tests require git and ripgrep on PATH")
+    if not shutil.which("git"):
+        pytest.fail("The tests require git on PATH")
     root = tmp_path / "reference"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
@@ -53,7 +53,7 @@ def reference(tmp_path):
             "version https://git-lfs.github.com/spec/v1\n" + "oid sha256:" + "0" * 64 + "\nsize 2000000\n"
         ),
         "client/Assets/huge.txt": "x" * 20_000,
-        "client/Assets/direct.cs": "class Café { }\r\n".encode("utf-16"),
+        "client/Assets/direct.cs": "class Café { } // Straße\r\n".encode("utf-16"),
         "server/Remote.cs": "class Remote { void Sell() {} }\n",
         "shared/Shared.md": "private sibling\n",
     }

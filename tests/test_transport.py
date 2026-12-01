@@ -5,8 +5,11 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
+import anyio
 import httpx2
 import pytest
 from mcp import ClientSession
@@ -99,8 +102,13 @@ def test_loopforge_v042_wire_shape(live_service):
         }, id=1)
         assert init.status_code == 200 and "result" in init.json()
         assert post("notifications/initialized").status_code == 202
-        tools = post("tools/list", id=3).json()["result"]["tools"]
-        assert P0 <= {tool["name"] for tool in tools}
+        tools = {tool["name"]: tool for tool in post("tools/list", id=3).json()["result"]["tools"]}
+        assert P0 <= tools.keys()
+        search_parameters = tools["search_code"]["inputSchema"]["properties"]
+        assert all(extension in search_parameters["extensions"]["description"] for extension in (".cs", ".anim", ".controller"))
+        assert "200" in search_parameters["limit"]["description"]
+        reverse_parameters = tools["get_asset_references"]["inputSchema"]["properties"]
+        assert "Reverse only" in reverse_parameters["source_path"]["description"]
         result = post("tools/call", {"name": "get_project_info", "arguments": {}}, id=4).json()["result"]
         assert not result.get("isError")
         assert json.loads(result["content"][0]["text"])["data"][0]["unity_project_path"] == "client"
@@ -171,3 +179,207 @@ def test_unpinned_project_info_refreshes_over_mcp(live_service, refresh_settings
         result = json.loads(after["content"][0]["text"])
         assert result["commit"] == updated
         assert result["meta"]["refresh"]["status"] == "updated"
+
+
+def registered_mcp(service, monkeypatch):
+    from unity_project_mcp import server
+
+    make_mcp = server.MCPServer
+    mcp = None
+
+    def capture_mcp(*args, **kwargs):
+        nonlocal mcp
+        mcp = make_mcp(*args, **kwargs)
+        return mcp
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "MCPServer", capture_mcp)
+        server.create_app(service, TOKEN)
+    return mcp
+
+
+@pytest.fixture
+def refreshing_app(refresh_settings, monkeypatch):
+    from unity_project_mcp.refresh import RefreshingProject
+
+    settings, writer, _ = refresh_settings
+    settings.limits.max_concurrent_queries = 1
+    service = RefreshingProject(settings)
+    mcp = registered_mcp(service, monkeypatch)
+
+    def run(scenario):
+        async def exercise():
+            # Saturating the regular worker limiter must also leave refresh isolation intact.
+            anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+
+            async def call(name, **arguments):
+                response = await mcp.call_tool(name, arguments)
+                result = response.model_dump(by_alias=True)
+                assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+                return result
+
+            await scenario(call)
+
+        asyncio.run(exercise())
+
+    return service, writer, run
+
+
+@pytest.mark.parametrize("cancel", [None, "first", "second"])
+def test_unpinned_info_waiters_leave_the_only_query_slot_available(refreshing_app, monkeypatch, cancel):
+    from test_refresh import SCRIPT, advance
+
+    service, writer, run = refreshing_app
+    old = service.current.commit
+    updated = advance(writer)
+    fetch = service.fetch
+    attempts = []
+
+    async def scenario(call):
+        loop = asyncio.get_running_loop()
+        entered, finish = asyncio.Event(), Event()
+
+        def blocked_fetch(deadline):
+            attempts.append(True)
+            loop.call_soon_threadsafe(entered.set)
+            assert finish.wait(timeout=10)
+            return fetch(deadline)
+
+        monkeypatch.setattr(service, "fetch", blocked_fetch)
+        pending = {"first": asyncio.create_task(call("get_project_info"))}
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            pending["second"] = asyncio.create_task(call("get_project_info"))
+            read = await asyncio.wait_for(call("read_file", path=SCRIPT, expected_commit=old), timeout=5)
+            assert not read.get("isError") and read["structuredContent"]["commit"] == old
+            pinned = await asyncio.wait_for(call("get_project_info", expected_commit=old), timeout=5)
+            assert not pinned.get("isError") and "refresh" not in pinned["structuredContent"]["meta"]
+            assert all(not waiter.done() for waiter in pending.values())
+
+            if cancel:
+                waiter = pending.pop(cancel)
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(waiter, timeout=5)
+                pending["replacement"] = asyncio.create_task(call("get_project_info"))
+                pinned = await asyncio.wait_for(call("get_project_info", expected_commit=old), timeout=5)
+                assert not pinned.get("isError") and all(not waiter.done() for waiter in pending.values())
+        finally:
+            finish.set()
+            results = await asyncio.wait_for(asyncio.gather(*pending.values(), return_exceptions=True), timeout=10)
+
+        assert len(attempts) == 1
+        for result in results:
+            assert not result.get("isError") and result["structuredContent"]["commit"] == updated
+        assert results[0] == results[1]
+
+    run(scenario)
+
+
+def test_refresh_worker_error_clears_the_in_flight_result(refreshing_app, monkeypatch):
+    from test_refresh import advance
+
+    service, writer, run = refreshing_app
+    updated = advance(writer)
+    fetch = service.fetch
+
+    def broken_fetch(_deadline):
+        raise RuntimeError("simulated worker failure")
+
+    async def scenario(call):
+        monkeypatch.setattr(service, "fetch", broken_fetch)
+        failed = await call("get_project_info")
+        assert failed["isError"] and failed["structuredContent"]["error"]["code"] == "INTERNAL_ERROR"
+
+        monkeypatch.setattr(service, "fetch", fetch)
+        service.next_refresh_at = 0
+        recovered = await call("get_project_info")
+        assert not recovered.get("isError") and recovered["structuredContent"]["commit"] == updated
+
+    run(scenario)
+
+
+def test_unpinned_info_wait_is_bounded_by_the_query_timeout(refreshing_app, monkeypatch):
+    service, _, run = refreshing_app
+
+    async def scenario(call):
+        loop = asyncio.get_running_loop()
+        entered, completed, finish = asyncio.Event(), asyncio.Event(), Event()
+        old = service.current.commit
+        invoke = service.invoke
+
+        def blocked_fetch(_deadline):
+            loop.call_soon_threadsafe(entered.set)
+            assert finish.wait(timeout=5)
+            return service.current
+
+        def track_worker(*args, **kwargs):
+            try:
+                return invoke(*args, **kwargs)
+            finally:
+                loop.call_soon_threadsafe(completed.set)
+
+        monkeypatch.setattr(service, "fetch", blocked_fetch)
+        monkeypatch.setattr(service, "invoke", track_worker)
+        monkeypatch.setattr(service.limits, "query_timeout_seconds", 0.2)
+        request = asyncio.create_task(call("get_project_info"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            timed_out = await asyncio.wait_for(request, timeout=3)
+            assert timed_out["isError"] and timed_out["structuredContent"]["error"]["code"] == "SEARCH_TIMEOUT"
+        finally:
+            finish.set()
+
+        await asyncio.wait_for(completed.wait(), timeout=5)
+        monkeypatch.setattr(service.limits, "query_timeout_seconds", 25)
+        recovered = await asyncio.wait_for(call("get_project_info"), timeout=5)
+        assert not recovered.get("isError") and recovered["structuredContent"]["commit"] == old
+
+    run(scenario)
+
+
+def test_runner_drains_refresh_work_when_the_last_waiter_cancels(settings, monkeypatch):
+    from unity_project_mcp.refresh import RefreshingProject
+
+    release, request_cancelled, exited = Event(), Event(), Event()
+
+    class BlockingRefresh(RefreshingProject):
+        def __init__(self):
+            self.settings = settings
+            self.limits = settings.limits
+
+        def invoke(self, name, **arguments):
+            assert name == "get_project_info" and not arguments
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=10)
+            return {"success": True}
+
+    mcp = registered_mcp(BlockingRefresh(), monkeypatch)
+    loop = entered = None
+
+    async def cancel_request():
+        nonlocal loop, entered
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        request = asyncio.create_task(mcp.call_tool("get_project_info", {}))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, timeout=5)
+        request_cancelled.set()
+
+    def run():
+        try:
+            # Uvicorn uses asyncio.Runner at the entrypoint under the activity lock.
+            asyncio.run(cancel_request())
+        finally:
+            exited.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        runner = executor.submit(run)
+        try:
+            assert request_cancelled.wait(timeout=5)
+            assert not exited.wait(timeout=0.5), "the runner exited before the refresh worker was released"
+        finally:
+            release.set()
+        runner.result(timeout=5)

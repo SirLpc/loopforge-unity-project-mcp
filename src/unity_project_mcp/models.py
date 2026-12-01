@@ -33,6 +33,7 @@ class Pagination:
 
     def page(
         self, rows: Iterable[dict], limit: int, *, binding: Any = None, cursor: str | None = None,
+        partial_on_timeout: bool = False,
     ) -> Page:
         offset = 0
         if cursor is not None:
@@ -43,16 +44,22 @@ class Pagination:
             offset = int(before)
         results = Page()
         used = 384
-        for row in islice(rows, offset, None):
-            cost = len(json_bytes(row)) + 1
-            if len(results.data) >= limit or used + cost > self.byte_limit:
-                if not results.data:
-                    raise ProjectError("OUTPUT_LIMIT", "One result exceeds the configured response limit")
-                results.truncated = True
-                if binding is not None:
-                    next_offset = offset + len(results.data)
-                    results.next_cursor = f"{next_offset}.{self._signature(binding, next_offset)}"
-                break
-            results.data.append(row)
-            used += cost
+        try:
+            for row in islice(rows, offset, None):
+                cost = len(json_bytes(row)) + 1
+                if len(results.data) >= limit or used + cost > self.byte_limit:
+                    if not results.data:
+                        raise ProjectError("OUTPUT_LIMIT", "One result exceeds the configured response limit")
+                    results.truncated = True
+                    if binding is not None:
+                        next_offset = offset + len(results.data)
+                        results.next_cursor = f"{next_offset}.{self._signature(binding, next_offset)}"
+                    break
+                results.data.append(row)
+                used += cost
+        except ProjectError as exc:
+            if not partial_on_timeout or exc.code != "SEARCH_TIMEOUT" or not results.data:
+                raise
+            results.truncated = True
+            results.details["partial_reason"] = exc.code
         return results

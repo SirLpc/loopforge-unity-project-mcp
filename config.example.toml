@@ -42,8 +42,9 @@ max_concurrent_queries = 4
 state_dir = ".state"
 # Omit log_file to log to stderr.
 # log_file = ".state/service.log"
-# Optional absolute paths to administrator-installed executables.
+# Optional absolute path to administrator-installed Git.
 # git = 'C:\Program Files\Git\cmd\git.exe'
+# Legacy setting retained for existing configurations. The explicit path is validated at startup.
 # rg = 'C:\tools\ripgrep\rg.exe'
 
 [refresh]

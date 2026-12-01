@@ -26,7 +26,9 @@ META_GUID = re.compile(r"^guid:[ \t]*([0-9a-fA-F]{32})[ \t]*$", re.M)
 OBJECT_ID = re.compile(r"^--- !u!\d+ &(-?\d{1,20})(?:[ \t]|$)", re.M)
 FLOW_REFERENCE = re.compile(r"^[ \t]*(?:-[ \t]*)?(?:[\w.-]+[ \t]*:[ \t]*)?\{([^{}]{1,1024})\}", re.M)
 FILE_ID = re.compile(r"-?\d{1,20}\Z", re.ASCII)
-ASSET_TYPES = frozenset({".prefab", ".unity", ".asset"})
+DEFAULT_REVERSE_TYPES = frozenset({".prefab", ".unity", ".asset"})
+SERIALIZED_TYPES = DEFAULT_REVERSE_TYPES | {".anim", ".controller"}
+SERIALIZATION_HINT = "Use a Unity YAML text serialized .prefab, .unity, .asset, .anim, or .controller file"
 ASSEMBLY_TYPES = frozenset({".asmdef", ".asmref"})
 BUILTINS = {f"0000000000000000{letter}000000000000000" for letter in ("d", "e", "f")}
 ZERO_GUID = "0" * 32
@@ -198,19 +200,22 @@ class Assets:
         page.truncated |= bool(self._skipped)
         return page
 
-    def get_asset_references(self, path: str, direction: str = "forward", limit: int | None = None) -> Page:
+    def get_asset_references(self, path: str, direction: str = "forward", limit: int | None = None,
+                             source_path: str | None = None) -> Page:
         project = self.project
+        if direction != "reverse" and source_path is not None:
+            raise ProjectError("INVALID_ARGUMENT", "source_path is only available for reverse asset references")
         entry = project.entry(path)
         limit = project._limit(limit)
         if direction == "reverse":
-            return self._reverse(entry, limit)
+            return self._reverse(entry, limit, source_path)
         if direction != "forward":
             raise ProjectError("INVALID_ARGUMENT", "direction must be forward or reverse")
-        if PurePosixPath(entry.path.casefold()).suffix not in ASSET_TYPES:
-            raise ProjectError("UNSUPPORTED_SERIALIZATION", "Use a Unity Prefab, Scene, or Asset file")
+        if PurePosixPath(entry.path.casefold()).suffix not in SERIALIZED_TYPES:
+            raise ProjectError("UNSUPPORTED_SERIALIZATION", SERIALIZATION_HINT)
         text = project.text(entry)
         if not unity_yaml(text):
-            raise ProjectError("UNSUPPORTED_SERIALIZATION", "Could not identify Unity text serialization")
+            raise ProjectError("UNSUPPORTED_SERIALIZATION", f"Could not identify Unity text serialization. {SERIALIZATION_HINT}")
         anchors = {int(match[1]) for match in OBJECT_ID.finditer(text)}
 
         def rows() -> Iterator[dict]:
@@ -240,19 +245,33 @@ class Assets:
         page.truncated |= bool(self._skipped)
         return page
 
-    def _reverse(self, asset: Entry, limit: int) -> Page:
+    def _reverse(self, asset: Entry, limit: int, source_path: str | None) -> Page:
         project = self.project
+        if source_path is None:
+            entries = self._unity_files(DEFAULT_REVERSE_TYPES)
+        else:
+            scope = project._scope(source_path)
+            if not any(within(scope, root) for root in self.roots):
+                raise ProjectError("PATH_NOT_ALLOWED", "source_path must be under the Unity project's Assets or Packages")
+            entry = project.files.get(scope)
+            source_path = entry.path if entry else project.directories.get(scope)
+            if source_path is None:
+                raise ProjectError("FILE_NOT_FOUND", "source_path is absent from the baseline index")
+            ensure_no_links(project.repository_root, source_path)
+            entries = project._files_in(scope, SERIALIZED_TYPES)
         meta = project.entry(asset.path + ".meta")
         match = META_GUID.search(project.text(meta))
         if not match or match[1].lower() == ZERO_GUID:
             raise ProjectError("INVALID_DATA", "The asset does not have a valid tracked GUID")
         guid = match[1].lower()
-        deadline = monotonic() + project.limits.search_timeout_seconds
+        deadline = project._search_deadline()
         skipped = 0
 
         def candidates() -> Iterator[str]:
             nonlocal skipped
-            for entry in self._unity_files(ASSET_TYPES):
+            for entry in entries:
+                if monotonic() >= deadline:
+                    raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
                 if entry.size <= project.limits.max_text_file_bytes:
                     yield entry.path
                 else:
@@ -270,14 +289,20 @@ class Assets:
                     continue
                 if unity_yaml(text):
                     for line, file_id, target, valid in references(text):
+                        if monotonic() >= deadline:
+                            raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
                         if valid and file_id and target == guid:
                             yield {"path": path, "line": line, "file_id": file_id, "guid": guid,
                                    "confidence": "serialized_candidate"}
                 else:
                     skipped += 1
+            if monotonic() >= deadline:
+                raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
 
-        page = project.pagination.page(rows(), limit)
+        page = project.pagination.page(rows(), limit, partial_on_timeout=True)
         page.details.update(direction="reverse", guid=guid, skipped_files=skipped)
+        if source_path is not None:
+            page.details["source_path"] = source_path
         page.truncated |= bool(skipped)
         return page
 

@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import hmac
 import json
 import logging
@@ -27,16 +28,23 @@ from .models import json_bytes
 from .project import Project
 from .refresh import RefreshingProject
 from .security import ensure_no_links, normalize_path
+from .textfiles import TEXT_EXTENSIONS
 
 
 LOGGER = logging.getLogger(__name__)
 AUTH_PATTERN = re.compile(rb"[A-Za-z0-9._~+/-]+=*")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 PathParam = Annotated[str, Field(min_length=1, max_length=1024)]
+SourcePathParam = Annotated[PathParam | None, Field(
+    description="Reverse only. An authorized repository-relative file or directory in the Unity project's Assets or Packages.",
+)]
 QueryParam = Annotated[str, Field(min_length=1, max_length=256)]
 CommitParam = Annotated[str, Field(max_length=64)]
 CursorParam = Annotated[str, Field(max_length=64)]
 ExtensionsParam = Annotated[list[Annotated[str, Field(max_length=25)]], Field(max_length=32)]
+CodeExtensionsParam = Annotated[ExtensionsParam | None, Field(
+    description="Defaults to .cs. Supported text extensions: " + ", ".join(sorted(TEXT_EXTENSIONS)),
+)]
 
 
 def protect_transport(app: ASGIApp, token: str, network: ServerConfig) -> ASGIApp:
@@ -69,14 +77,43 @@ def protect_transport(app: ASGIApp, token: str, network: ServerConfig) -> ASGIAp
 
 def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
     network = project.settings.server
+    ResultLimitParam = Annotated[int | None, Field(description=(
+        f"Use a limit from 1 to {project.limits.max_search_limit}. Defaults to {project.limits.default_search_limit}."
+    ))]
     mcp = MCPServer(
         "unity-project-mcp", version="0.1.0", subscriptions=False,
         instructions="Read a pinned Unity project through Git repository-relative paths. Get the project commit first.",
     )
     slots = BoundedSemaphore(project.limits.max_concurrent_queries)
+    refresh_task: asyncio.Task[dict] | None = None
+
+    async def refresh_info(started: float) -> dict:
+        nonlocal refresh_task
+        try:
+            # Uvicorn drains this executor before releasing the service activity lock.
+            return await asyncio.to_thread(project.invoke, "get_project_info")
+        except ProjectError as exc:
+            return project.failed("get_project_info", started, exc)
+        except Exception:
+            return project.failed("get_project_info", started, ProjectError(
+                "INTERNAL_ERROR", "The project query could not be completed",
+            ))
+        finally:
+            refresh_task = None
 
     async def invoke(tool: str, **arguments) -> CallToolResult:
-        if slots.acquire(blocking=False):
+        nonlocal refresh_task
+        if isinstance(project, RefreshingProject) and tool == "get_project_info" and arguments.get("expected_commit") is None:
+            started = monotonic()
+            if refresh_task is None:
+                refresh_task = asyncio.create_task(refresh_info(started))
+            try:
+                # The shared worker outlives an individual request's wait or cancellation.
+                async with asyncio.timeout(project.limits.query_timeout_seconds):
+                    result = await asyncio.shield(refresh_task)
+            except TimeoutError:
+                result = project.failed(tool, started, ProjectError("SEARCH_TIMEOUT", "Query exceeded its time limit"))
+        elif slots.acquire(blocking=False):
             try:
                 result = await anyio.to_thread.run_sync(partial(project.invoke, tool, **arguments))
             finally:
@@ -112,23 +149,26 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
                             cursor=cursor, expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
-    async def search_code(query: QueryParam, path: PathParam | None = None, extensions: ExtensionsParam | None = None,
-                          case_sensitive: bool = False, context_lines: int = 0, limit: int | None = None,
+    async def search_code(query: QueryParam, path: PathParam | None = None, extensions: CodeExtensionsParam = None,
+                          case_sensitive: bool = False, context_lines: int = 0, limit: ResultLimitParam = None,
                           expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Literal code search with line numbers and up to 5 surrounding lines on each side. Searches C# by default."""
+        """Literal code search with line numbers and up to 5 surrounding lines on each side.
+
+        Searches C# by default. Specify extensions to search other text files, including .anim and .controller.
+        """
         return await invoke("search_code", query=query, path=path, extensions=extensions, case_sensitive=case_sensitive,
                             context_lines=context_lines, limit=limit, expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def read_file(path: PathParam, start_line: int = 1, end_line: int | None = None,
                         expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Read a bounded inclusive line range from an authorized text file. Lines are 1-based."""
+        """Read a bounded, 1-based inclusive line range from an authorized text file, including .anim and .controller."""
         return await invoke("read_file", path=path, start_line=start_line, end_line=end_line, expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def find_references(symbol: QueryParam, path: PathParam | None = None, limit: int | None = None,
                               expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Find textual C# identifier occurrences. These are candidate references, including declarations."""
+        """Find occurrences of a single C# identifier, including declarations. Use search_code for qualified names."""
         return await invoke("find_references", symbol=symbol, path=path, limit=limit, expected_commit=expected_commit)
 
     @mcp.tool(annotations=READ_ONLY)
@@ -144,9 +184,15 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_asset_references(path: PathParam, direction: Literal["forward", "reverse"] = "forward",
-                                   limit: int | None = None, expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Inspect Unity YAML GUID/FileID dependencies, or find serialized candidates pointing to an asset's GUID."""
-        return await invoke("get_asset_references", path=path, direction=direction, limit=limit, expected_commit=expected_commit)
+                                   limit: ResultLimitParam = None, expected_commit: CommitParam | None = None,
+                                   source_path: SourcePathParam = None) -> CallToolResult:
+        """Inspect Unity YAML GUID/FileID dependencies or find serialized candidates pointing to an asset's GUID.
+
+        Forward accepts .prefab, .unity, .asset, .anim, and .controller. Reverse searches .prefab, .unity, and .asset
+        by default. Provide source_path in reverse mode to scope the search and include .anim and .controller.
+        """
+        return await invoke("get_asset_references", path=path, direction=direction, limit=limit,
+                            expected_commit=expected_commit, source_path=source_path)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_git_log(path: PathParam | None = None, limit: int = 10,

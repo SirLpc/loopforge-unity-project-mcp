@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +23,13 @@ from .security import ensure_no_links
 LOGGER = logging.getLogger(__name__)
 ACTIVE_REF = "refs/unity-project-mcp/active"
 BOOTSTRAP_TIMEOUT_SECONDS = 300
+SNAPSHOT_RETENTION_SECONDS = 15 * 60
+
+
+@dataclass(frozen=True)
+class _PublishedSnapshots:
+    current: Project
+    previous: tuple[tuple[Project, float], ...] = ()
 
 
 class RefreshingProject:
@@ -45,7 +53,11 @@ class RefreshingProject:
         if not cache.exists():
             self._seed(reference, cache)
         self.git = Git(cache, settings, bare=True)
-        self.current = self._snapshot(self.git, self._commit(self.git, ACTIVE_REF))
+        self._published = _PublishedSnapshots(self._snapshot(self.git, self._commit(self.git, ACTIVE_REF)))
+
+    @property
+    def current(self) -> Project:
+        return self._published.current
 
     def _remote_url(self, reference: Git) -> str:
         # The name and URL come from administrator-owned configuration.
@@ -147,8 +159,17 @@ class RefreshingProject:
                 status = "failed"
                 try:
                     candidate = self.fetch(deadline)
-                    status = "unchanged" if candidate is self.current else "updated"
-                    self.current = candidate
+                    published = self._published
+                    status = "unchanged"
+                    if candidate is not published.current:
+                        replaced_at = monotonic()
+                        previous = tuple((snapshot, expires_at) for snapshot, expires_at in published.previous
+                                         if expires_at > replaced_at)
+                        # Swap the whole view so a pin can find the outgoing snapshot as soon as it stops being current.
+                        self._published = _PublishedSnapshots(candidate, (
+                            (published.current, replaced_at + SNAPSHOT_RETENTION_SECONDS), *previous[:1],
+                        ))
+                        status = "updated"
                     LOGGER.info("reference refresh=%s commit=%s", status, self.current.commit)
                 except (OSError, ProjectError) as exc:
                     LOGGER.warning("reference refresh=failed commit=%s error=%s", self.current.commit,
@@ -161,7 +182,14 @@ class RefreshingProject:
 
     def invoke(self, name: str, *, expected_commit: str | None = None, **arguments) -> dict:
         if name != "get_project_info" or expected_commit is not None:
-            return self.current.invoke(name, expected_commit=expected_commit, **arguments)
+            published = self._published
+            snapshot = published.current
+            if expected_commit is not None:
+                commit = expected_commit.casefold()
+                now = monotonic()
+                snapshot = next((previous for previous, expires_at in published.previous
+                                 if expires_at > now and previous.commit == commit), snapshot)
+            return snapshot.invoke(name, expected_commit=expected_commit, **arguments)
         started = monotonic()
         query_deadline = started + self.limits.query_timeout_seconds
         response_budget = min(5, self.limits.query_timeout_seconds / 2)

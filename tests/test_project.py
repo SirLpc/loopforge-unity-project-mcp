@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -146,6 +147,161 @@ def test_code_search_is_literal_and_scoped(project):
     assert call(project, "search_code", query="café", path="client/Assets")["data"][0]["path"] == "client/Assets/direct.cs"
 
 
+@pytest.mark.parametrize("path", ["client/Assets/direct.cs", "client/Assets"])
+def test_code_search_uses_full_unicode_casefold(project, path):
+    result = call(project, "search_code", query="STRASSE", path=path)
+    assert result["success"]
+    assert [(row["path"], row["line"], row["text"]) for row in result["data"]] == [
+        ("client/Assets/direct.cs", 1, "class Café { } // Straße"),
+    ]
+    assert call(project, "search_code", query="STRASSE", path=path, case_sensitive=True)["data"] == []
+
+
+def test_code_search_works_without_ripgrep(settings, tmp_path, monkeypatch):
+    from unity_project_mcp.project import Project
+
+    settings.runtime.git = Path(shutil.which("git")).resolve()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = call(Project(settings), "search_code", query="Café", path="client/Assets/direct.cs")
+    assert result["success"] and result["data"][0]["line"] == 1
+
+
+@pytest.mark.parametrize("path, extension, error", [
+    ("client/Assets/bad.cs", "cs", "BINARY_FILE"),
+    ("client/Assets/lfs.asset", "asset", "GIT_LFS_POINTER"),
+    ("client/Assets/huge.txt", "txt", "FILE_TOO_LARGE"),
+])
+def test_code_search_skips_bad_files_only_in_directory_scans(settings, path, extension, error):
+    from unity_project_mcp.project import Project
+
+    settings.limits.max_text_file_bytes = 10000
+    project = Project(settings)
+    exact = call(project, "search_code", query="does-not-match", path=path, extensions=[extension])
+    assert exact["error"]["code"] == error
+    directory = call(project, "search_code", query="does-not-match", path="client/Assets", extensions=[extension])
+    assert directory["success"] and directory["meta"]["truncated"]
+    assert directory["meta"]["skipped_files"] >= 1
+
+
+@pytest.mark.parametrize("tool, arguments", [
+    ("search_code", {"query": "InventoryManager"}),
+    ("find_references", {"symbol": "InventoryManager"}),
+])
+@pytest.mark.parametrize("interruption, expected_error", [
+    ("later_timeout", None),
+    ("before_first_hit", "SEARCH_TIMEOUT"),
+    ("changed_baseline", "PROJECT_CHANGED"),
+    ("later_git_error", "GIT_ERROR"),
+])
+def test_code_queries_preserve_verified_rows_on_timeout(project, reference, monkeypatch, tool, arguments,
+                                                        interruption, expected_error):
+    from unity_project_mcp.errors import ProjectError
+    from unity_project_mcp.process import QUERY_DEADLINE
+
+    blobs = project.git.blobs
+
+    def interrupted_blobs(entries, *, deadline):
+        if interruption != "before_first_hit":
+            for entry, blob in blobs(entries, deadline=deadline):
+                if entry.path == "client/Assets/Scripts/-Other.cs":
+                    yield entry, blob
+                    break
+        if interruption == "changed_baseline":
+            (reference / "server/Remote.cs").write_text("tracked change in denied sibling\n", encoding="utf-8")
+        error = "GIT_ERROR" if interruption == "later_git_error" else "SEARCH_TIMEOUT"
+        raise ProjectError(error, "Search interrupted")
+
+    monkeypatch.setattr(project.git, "blobs", interrupted_blobs)
+    outer_deadline = monotonic() + 5
+    token = QUERY_DEADLINE.set(outer_deadline)
+    try:
+        result = call(project, tool, path="client/Assets/Scripts", **arguments)
+        assert QUERY_DEADLINE.get() == outer_deadline
+    finally:
+        QUERY_DEADLINE.reset(token)
+
+    if expected_error:
+        assert not result["success"] and result["error"]["code"] == expected_error
+        assert result["data"] == []
+    else:
+        assert result["success"] and result["meta"]["truncated"]
+        assert result["meta"]["partial_reason"] == "SEARCH_TIMEOUT"
+        assert [(row["path"], row["line"]) for row in result["data"]] == [("client/Assets/Scripts/-Other.cs", 2)]
+
+
+def test_code_scan_deadline_reserves_time_under_parent_deadline(project, monkeypatch):
+    from unity_project_mcp.process import QUERY_DEADLINE
+
+    blobs = project.git.blobs
+    verify = project.verify
+    scan_deadlines = []
+    verification_deadlines = []
+
+    def record_scan(entries, *, deadline):
+        scan_deadlines.append(deadline)
+        yield from blobs(entries, deadline=deadline)
+
+    def record_verification():
+        verification_deadlines.append(QUERY_DEADLINE.get())
+        verify()
+
+    monkeypatch.setattr(project.git, "blobs", record_scan)
+    monkeypatch.setattr(project, "verify", record_verification)
+    outer_deadline = monotonic() + 3
+    token = QUERY_DEADLINE.set(outer_deadline)
+    try:
+        result = call(project, "search_code", query="Sell", path="client/Assets/Scripts")
+    finally:
+        QUERY_DEADLINE.reset(token)
+
+    assert result["success"] and len(result["data"]) == 2
+    assert verification_deadlines == [outer_deadline, outer_deadline]
+    scan_deadline, = scan_deadlines
+    assert monotonic() < scan_deadline < outer_deadline
+
+
+@pytest.mark.parametrize("deadline_source", ["search_setting", "parent_context"])
+def test_short_bare_search_budget_leaves_time_to_scan(settings, reference, tmp_path, monkeypatch, deadline_source):
+    from unity_project_mcp import project as project_module
+    from unity_project_mcp.git import Baseline, Git
+    from unity_project_mcp.process import QUERY_DEADLINE
+
+    snapshot = tmp_path / "snapshot.git"
+    git(reference, "clone", "--bare", "--no-local", str(reference), str(snapshot))
+    commit = git(reference, "rev-parse", "HEAD")
+    project = project_module.Project(settings, git=Git(snapshot, settings, bare=True),
+                                     baseline=Baseline(commit, "main", False))
+    path = "client/Assets/Scripts/InventoryManager.cs"
+    raw = project.git.blob(project.entry(path))
+    verify = project.verify
+    now = 100.0
+    budget = 0.06
+
+    def timed_verify():
+        nonlocal now
+        verify()
+        now += 0.01
+
+    def timed_blob(entry, *, deadline):
+        nonlocal now
+        now += 0.005
+        return raw
+
+    monkeypatch.setattr(project_module, "monotonic", lambda: now)
+    monkeypatch.setattr(project, "verify", timed_verify)
+    monkeypatch.setattr(project.git, "blob", timed_blob)
+    if deadline_source == "search_setting":
+        project.limits.search_timeout_seconds = budget
+    token = QUERY_DEADLINE.set(now + budget if deadline_source == "parent_context" else None)
+    try:
+        result = call(project, "search_code", query="Sell", path=path)
+    finally:
+        QUERY_DEADLINE.reset(token)
+
+    assert result["success"] and not result["meta"]["truncated"], result
+    assert [row["line"] for row in result["data"]] == [3, 4]
+
+
 def test_references_are_candidates(project):
     result = call(project, "find_references", symbol="Sell")
     assert {row["line"] for row in result["data"]} == {3, 4}
@@ -201,6 +357,22 @@ def test_dirty_and_changed_baselines(project, settings, reference):
         Project(settings)
     git(reference, "restore", "--", "server/Remote.cs")
     assert call(project, "get_project_info")["error"]["code"] == "PROJECT_CHANGED"
+
+
+def test_verify_rejects_baseline_invalidation_during_status(project, monkeypatch):
+    from unity_project_mcp.errors import ProjectError
+
+    status = project.git.status
+
+    def status_after_concurrent_invalidation():
+        baseline = status()
+        project.changed.set()
+        return baseline
+
+    monkeypatch.setattr(project.git, "status", status_after_concurrent_invalidation)
+    with pytest.raises(ProjectError) as error:
+        project.verify()
+    assert error.value.code == "PROJECT_CHANGED"
 
 
 def test_branch_change_at_same_commit_is_detected(project, reference):
@@ -320,3 +492,20 @@ def test_directory_search_batches_authorized_blob_reads(project, monkeypatch):
         entry.oid for entry in project.files.values() if entry.path.startswith("client/Assets/")
         and entry.path.endswith(".cs")
     }
+
+
+def test_git_blob_batches_reduce_launches_for_large_searches(project, monkeypatch):
+    from unity_project_mcp.git import Entry
+
+    entries = [Entry(f"fixture-{number}.cs", f"{number:040x}", 1024**2) for number in range(14)]
+    batches = []
+
+    def read_batch(batch, cap, deadline):
+        batches.append((len(batch), cap))
+        yield from ((entry, b"") for entry in batch)
+
+    monkeypatch.setattr(project.git, "_blob_batch", read_batch)
+    blobs = list(project.git.blobs(entries, deadline=monotonic() + 10))
+    assert [entry for entry, _ in blobs] == entries
+    assert [count for count, _ in batches] == [7, 7]
+    assert all(size <= 8 * 1024**2 for _, size in batches)

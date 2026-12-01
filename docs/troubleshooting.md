@@ -6,7 +6,7 @@
 | `421 Invalid Host` 或 `403 Invalid Origin` | 将实际 Host 和带协议的 Origin 精确配置到对应允许列表，反向代理使用的上游 Host 也要匹配 |
 | Windows 连接成功，WSL 或容器超时 | 从实际调用进程所在网络探测目标，按 NAT、镜像网络或 Docker Desktop 选择地址，并让管理员检查绑定、路由和防火墙 |
 | `INVALID_CONFIG` | 核对 Git 根目录、Unity 子目录、配置格式、工具绝对路径及日志和状态目录的位置。参考仓库需要仓库内的本地 `.git` 元数据和完整的已检出索引 |
-| `DEPENDENCY_UNAVAILABLE` | 检查 Python 服务环境、Git for Windows 与 ripgrep 路径，核对所需本地 Git 对象是否存在 |
+| `DEPENDENCY_UNAVAILABLE` | 检查 Python 服务环境、Git for Windows、显式配置的工具路径，核对所需本地 Git 对象是否存在 |
 | `PROJECT_CHANGED` | 停止服务，检查 HEAD、分支和所有已跟踪目录的改动，确认参考仓库清洁后重启 |
 | `COMMIT_MISMATCH` | 获取最新 `get_project_info`，用新 SHA 重查技术方案涉及的证据 |
 | `PATH_NOT_ALLOWED` / `FILE_NOT_FOUND` | 检查仓库相对路径、授权范围、敏感名称、Git 跟踪状态和 NTFS 重解析点 |

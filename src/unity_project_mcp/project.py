@@ -12,10 +12,10 @@ from time import monotonic
 from .assets import Assets
 from .config import DEFAULT_FOLDERS, Settings, executable
 from .errors import ProjectError
-from .git import Baseline, Entry, Git, remaining
+from .git import Baseline, Entry, Git
 from .history import History
 from .models import Page, Pagination, json_bytes
-from .process import QUERY_DEADLINE, command_environment, run_bounded
+from .process import QUERY_DEADLINE
 from .security import PathPolicy, ensure_no_links, normalize_path
 from .textfiles import TEXT_EXTENSIONS, clip, decode_text, json_object, package_rows, redact_package_json, text_lines
 
@@ -56,10 +56,10 @@ class Project:
         if not self.repository_root.is_dir():
             raise ProjectError("INVALID_CONFIG", "repository_root must be an existing Git repository root")
         self.git = git or Git(self.repository_root, settings)
-        self.rg = executable("rg", settings.runtime.rg, reference_root)
-        if self.git.bare and self.rg.is_relative_to(self.repository_root):
-            raise ProjectError("INVALID_CONFIG", "rg must be installed outside the refresh cache")
-        self.rg_env = command_environment(self.rg)
+        if settings.runtime.rg is not None:
+            rg = executable("rg", settings.runtime.rg, reference_root)
+            if self.git.bare and rg.is_relative_to(self.repository_root):
+                raise ProjectError("INVALID_CONFIG", "rg must be installed outside the refresh cache")
         self.unity_path = normalize_path(settings.project.unity_project_path)
         if self.unity_path == ".":
             raise ProjectError("INVALID_CONFIG", "unity_project_path must be a subdirectory of repository_root")
@@ -144,6 +144,7 @@ class Project:
             changed = True
         if changed:
             self.changed.set()
+        if self.changed.is_set():
             raise ProjectError("PROJECT_CHANGED", "The reference baseline or tracked worktree changed")
 
     def invoke(self, name: str, *, expected_commit: str | None = None, **arguments) -> dict:
@@ -152,7 +153,7 @@ class Project:
         if name in SEARCH_TOOLS:
             duration = min(duration, self.limits.search_timeout_seconds)
         deadline = started + duration
-        if outer_deadline := QUERY_DEADLINE.get():
+        if (outer_deadline := QUERY_DEADLINE.get()) is not None:
             deadline = min(deadline, outer_deadline)
         deadline_token = QUERY_DEADLINE.set(deadline)
         try:
@@ -162,8 +163,27 @@ class Project:
             if expected_commit is not None and expected_commit.casefold() != self.commit:
                 raise ProjectError("COMMIT_MISMATCH", "expected_commit does not match the service baseline")
             service = self.assets if name in ASSET_TOOLS else self.history if name in HISTORY_TOOLS else self
-            page = getattr(service, name)(**arguments)
+            query = getattr(service, name)
+            partial_search = name in {"search_code", "find_references"} or (
+                name == "get_asset_references" and arguments.get("direction") == "reverse"
+            )
+            if partial_search:
+                now = monotonic()
+                headroom = 0.1
+                # Worktree verification runs Git status. Estimate its cost from the initial check.
+                if not self.git.bare:
+                    headroom = max(headroom, (now - started) * 1.5)
+                headroom = min(headroom, max(0, deadline - now) / 2)
+                scan_token = QUERY_DEADLINE.set(deadline - headroom)
+                try:
+                    page = query(**arguments)
+                finally:
+                    QUERY_DEADLINE.reset(scan_token)
+            else:
+                page = query(**arguments)
             self.verify()
+            if partial_search and monotonic() >= deadline:
+                raise ProjectError("SEARCH_TIMEOUT", "Query exceeded its time limit")
             result = self._result(started, page)
             if len(json_bytes(result)) > self.limits.max_response_bytes:
                 raise ProjectError("OUTPUT_LIMIT", "Result exceeded the configured response limit")
@@ -194,6 +214,11 @@ class Project:
         if not 1 <= value <= self.limits.max_search_limit:
             raise ProjectError("INVALID_ARGUMENT", "limit is outside the configured range")
         return value
+
+    def _search_deadline(self) -> float:
+        deadline = monotonic() + self.limits.search_timeout_seconds
+        query_deadline = QUERY_DEADLINE.get()
+        return min(deadline, query_deadline) if query_deadline is not None else deadline
 
     def _scope(self, path: str | None) -> str:
         return self.policy.require(path, ancestors=True).casefold() if path is not None else "."
@@ -343,27 +368,23 @@ class Project:
     def matches(self, query: str, path: str | None, extensions: frozenset[str], case_sensitive: bool,
                 context: int, limit: int | None, *, symbol: bool = False, deadline: float | None = None) -> Page:
         query, scope, limit = literal(query), self._scope(path), self._limit(limit)
-        deadline = deadline if deadline is not None else monotonic() + self.limits.search_timeout_seconds
+        scan_deadline = self._search_deadline()
+        deadline = min(deadline, scan_deadline) if deadline is not None else scan_deadline
         word = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)") if symbol else None
         needle = query if case_sensitive else query.casefold()
         skipped = 0
         clipped = False
+
+        def contains_literal(text: str) -> bool:
+            return needle in (text if case_sensitive else text.casefold())
 
         def candidates() -> Iterator[tuple[Entry, str]]:
             nonlocal skipped
             if scope in self.files:
                 for entry in self._files_in(scope, extensions):
                     text = self._public_text(entry, deadline=deadline)
-                    flags = [] if case_sensitive else ["--ignore-case"]
-                    found = run_bounded(
-                        [str(self.rg), "--no-config", "--fixed-strings", "--quiet", *flags, "-e", query, "--", "-"],
-                        self.repository_root, self.rg_env, timeout=remaining(deadline, self.limits.search_timeout_seconds),
-                        cap=1024, input_bytes=text.encode("utf-8"),
-                    )
-                    if found.returncode == 0:
+                    if contains_literal(text):
                         yield entry, text
-                    elif found.returncode != 1:
-                        raise ProjectError("SEARCH_ERROR", "Ripgrep could not search the requested file")
                 return
 
             def eligible_entries() -> Iterator[Entry]:
@@ -389,7 +410,7 @@ class Project:
                     skipped += 1
                     continue
                 text = self._redact_file_text(entry, text)
-                if needle in (text if case_sensitive else text.casefold()):
+                if contains_literal(text):
                     ensure_no_links(self.repository_root, entry.path)
                     yield entry, text
 
@@ -403,7 +424,7 @@ class Project:
                     number, line = upcoming.popleft()
                     if monotonic() >= deadline:
                         raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
-                    matches = word.search(line) if word else needle in (line if case_sensitive else line.casefold())
+                    matches = word.search(line) if word else contains_literal(line)
                     if matches:
                         row = self._line(number, line, group_size=2 * context + 1)
                         row["path"] = entry.path
@@ -417,8 +438,10 @@ class Project:
                     before.append((number, line))
                     if following := next(lines, None):
                         upcoming.append(following)
+            if monotonic() >= deadline:
+                raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
 
-        page = self.pagination.page(rows(), limit)
+        page = self.pagination.page(rows(), limit, partial_on_timeout=True)
         page.truncated |= bool(skipped or clipped)
         page.details["skipped_files"] = skipped
         return page

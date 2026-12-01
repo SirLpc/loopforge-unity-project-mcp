@@ -4,7 +4,7 @@
 
 ## 安装和启动
 
-需要 Windows、Python 3.11 或以上、Git for Windows、ripgrep 和 `uv`。依赖从 `uv.lock` 安装，官方 MCP Python SDK 固定为 `2.3.0`。
+需要 Windows、Python 3.11 或以上、Git for Windows 和 `uv`。依赖从 `uv.lock` 安装，官方 MCP Python SDK 固定为 `2.3.0`。
 
 ```powershell
 .\scripts\install.ps1
@@ -39,7 +39,7 @@ $env:UNITY_MCP_TOKEN = .\.venv\Scripts\python.exe -c "import secrets; print(secr
 
 默认开放 `client/Assets`、`client/Packages`、`client/ProjectSettings`、`client/Docs`、`client/LocalTests` 中的已跟踪路径。其他模块可显式加入 `search.include_paths`。要开放 Bundles 或 HybridCLRData，还需从 `search.exclude_directories` 移除对应名称。Git 元数据、AI 指令目录和常见凭据文件名受固定阻止规则约束。
 
-`runtime.state_dir` 默认是服务目录下的 `.state`，可配置 `runtime.log_file` 持久化标准日志。服务、日志和状态均保存在参考仓库之外。`UNITY_MCP_CONFIG` 可指定配置文件。环境变量 `UNITY_MCP_REPOSITORY_ROOT`、`UNITY_MCP_UNITY_PROJECT_PATH`、`UNITY_MCP_HOST`、`UNITY_MCP_PORT`、`UNITY_MCP_STATE_DIR`、`UNITY_MCP_LOG_FILE`、`UNITY_MCP_GIT`、`UNITY_MCP_RG` 覆盖对应 TOML 字段。
+`runtime.state_dir` 默认是服务目录下的 `.state`，可配置 `runtime.log_file` 持久化标准日志。服务、日志和状态均保存在参考仓库之外。`UNITY_MCP_CONFIG` 可指定配置文件。环境变量 `UNITY_MCP_REPOSITORY_ROOT`、`UNITY_MCP_UNITY_PROJECT_PATH`、`UNITY_MCP_HOST`、`UNITY_MCP_PORT`、`UNITY_MCP_STATE_DIR`、`UNITY_MCP_LOG_FILE`、`UNITY_MCP_GIT`、`UNITY_MCP_RG` 覆盖对应 TOML 字段。旧配置可保留 `runtime.rg`，显式设置的路径仍会在启动时校验。
 
 ## 工具
 
@@ -60,6 +60,8 @@ $env:UNITY_MCP_TOKEN = .\.venv\Scripts\python.exe -c "import secrets; print(secr
 
 调用先取 `get_project_info`，再将返回的 `commit` 作为 `expected_commit` 传给后续工具。路径使用仓库相对形式，如 `client/Assets/Scripts/InventoryManager.cs`。响应包含 `success`、`commit`、`data` 和 `meta`。`meta` 提供结果数、是否截断、下一页和耗时。失败返回 `error.code`，并设置 MCP 的 `isError`。
 
+代码检索、C# 引用检索和反向资产引用扫描在找到匹配后超时，且最终基线校验通过时，会返回已经验证的结果，并设置 `meta.truncated=true` 和 `meta.partial_reason="SEARCH_TIMEOUT"`。超时前未找到匹配时返回 `error.code="SEARCH_TIMEOUT"`。
+
 ## 更新参考仓库
 
 要在 Chat 开始查源码时自动检查远端，在服务使用的配置中加入：
@@ -73,9 +75,9 @@ cooldown_seconds = 60
 timeout_seconds = 15
 ```
 
-初次启用后运行 `./scripts/restart.ps1 -StartupTimeoutSeconds 330`。服务用当前分支上干净的参考检出初始化状态目录中的独立裸仓库，需要额外空间存放 Git 对象。首次复制最长等待 300 秒，后续重启可复用缓存。首次查询和冷却结束后的下一次无 `expected_commit` 的 `get_project_info` 会检查配置的远端分支。同一服务的并发请求共用一次检查。冷却时间从尝试结束算起，远端不可用或新提交无法快进时继续使用上次可查询的 SHA。
+初次启用后运行 `./scripts/restart.ps1 -StartupTimeoutSeconds 330`。服务用当前分支上干净的参考检出初始化状态目录中的独立裸仓库，需要额外空间存放 Git 对象。首次复制最长等待 300 秒，后续重启可复用缓存。首次查询和冷却结束后的下一次无 `expected_commit` 的 `get_project_info` 会检查配置的远端分支。这类并发请求异步等待同一次检查，等待时限由 `limits.query_timeout_seconds` 控制，普通查询和指定 SHA 的项目概况继续使用常规查询槽。冷却时间从尝试结束算起，远端不可用、新提交无法快进或未通过验证时继续使用上次可查询的 SHA。
 
-`meta.refresh.status` 返回 `updated`、`unchanged` 或 `failed`，`checked_at` 是该次刷新结束的 UTC 时间。查询继续使用顶层 `commit`。收到 `COMMIT_MISMATCH` 时，重新读项目概况并按新的 SHA 查询。远端读取使用 Windows 部署账号的 Git 凭据，应可无交互访问。自动刷新默认关闭。
+`meta.refresh.status` 返回 `updated`、`unchanged` 或 `failed`，`checked_at` 是该次刷新结束的 UTC 时间。查询继续使用顶层 `commit`。服务最多保留两个已发布的旧快照，每个快照从被替换时起可用 15 分钟。服务重启后从当前快照开始。收到 `COMMIT_MISMATCH` 时，重新读项目概况并按新的 SHA 查询。远端读取使用 Windows 部署账号的 Git 凭据，应可无交互访问。自动刷新默认关闭。
 
 ### 手动快进本地检出
 

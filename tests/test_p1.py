@@ -13,6 +13,11 @@ BUILTIN = "0000000000000000f000000000000000"
 STORE = "client/Assets/Prefabs/Store.prefab"
 SCRIPT_PATH = "client/Assets/Scripts/InventoryManager.cs"
 ASSEMBLY_PATH = "client/Assets/Scripts/Shared.asmdef"
+ANIMATION = "client/Assets/Animations/Walk.Anim"
+CONTROLLER = "client/Packages/com.test.local/Walk.controller"
+RAW_ANIMATION = "client/Assets/Animations/Raw.anim"
+LFS_CONTROLLER = "client/Assets/Animations/Pointer.controller"
+PLAIN_CONTROLLER = "client/Assets/Animations/Plain.controller"
 
 
 @pytest.fixture
@@ -29,6 +34,17 @@ def asset_project(settings, reference):
             f"  # m_Comment: {{fileID: 9, guid: {SCRIPT}, type: 3}}\n"
             f"  m_String: \"{{fileID: 8, guid: {SCRIPT}, type: 3}}\"\n"
         ),
+        ANIMATION: (
+            "%YAML 1.1\n--- !u!74 &7400000\nAnimationClip:\n  m_Name: WalkFixture\n"
+            f"  m_Script: {{fileID: 11500000, guid: {SCRIPT}, type: 3}}\n"
+        ),
+        CONTROLLER: (
+            "%YAML 1.1\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: WalkFixture\n"
+            f"  m_Script: {{fileID: 11500000, guid: {SCRIPT}, type: 3}}\n"
+        ),
+        RAW_ANIMATION: f"WalkFixture {{fileID: 1, guid: {SCRIPT}}}\n".encode() + b"\x00\xff",
+        LFS_CONTROLLER: f"version https://git-lfs.github.com/spec/v1\noid sha256:{'0' * 64}\nsize 2000000\n",
+        PLAIN_CONTROLLER: "plain text fixture\n",
         STORE + ".meta": f"fileFormatVersion: 2\nguid: {PREFAB}\n",
         SCRIPT_PATH + ".meta": f"fileFormatVersion: 2\nguid: {SCRIPT}\nMonoImporter:\n",
         ASSEMBLY_PATH: json.dumps({"name": "Game.Shared"}),
@@ -46,7 +62,7 @@ def asset_project(settings, reference):
     for rel, value in paths.items():
         target = reference / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(value, encoding="utf-8", newline="\n")
+        target.write_bytes(value.encode() if isinstance(value, str) else value)
     git(reference, "add", "--", *paths)
     git(reference, "commit", "-qm", "Add Unity asset references")
     return Project(settings)
@@ -56,6 +72,21 @@ def invoke(project, name, **arguments):
     result = project.invoke(name, **arguments)
     assert result["success"], result
     return result
+
+
+def test_reverse_asset_scan_returns_matches_before_timeout(asset_project, monkeypatch):
+    from unity_project_mcp.errors import ProjectError
+
+    grep_files = asset_project.git.grep_files
+
+    def interrupted_grep(*args, **kwargs):
+        yield from grep_files(*args, **kwargs)
+        raise ProjectError("SEARCH_TIMEOUT", "Search interrupted")
+
+    monkeypatch.setattr(asset_project.git, "grep_files", interrupted_grep)
+    result = invoke(asset_project, "get_asset_references", path=SCRIPT_PATH, direction="reverse", source_path=STORE)
+    assert result["meta"]["truncated"] and result["meta"]["partial_reason"] == "SEARCH_TIMEOUT"
+    assert [(row["path"], row["line"], row["file_id"]) for row in result["data"]] == [(STORE, 4, 11500000)]
 
 
 def test_guid_index_uses_baseline_and_external_cache(asset_project, settings, reference):
@@ -88,10 +119,78 @@ def test_forward_asset_references_include_file_ids_and_uncertainty(asset_project
     assert not by_status["unresolved_file_id"]["file_id_verified"]
 
 
+@pytest.mark.parametrize("path", [ANIMATION, CONTROLLER])
+def test_read_file_accepts_unity_animation_yaml(asset_project, path):
+    result = invoke(asset_project, "read_file", path=path.upper(), start_line=4, end_line=4)
+    assert result["meta"]["path"] == path
+    assert result["data"] == [{"line": 4, "text": "  m_Name: WalkFixture", "truncated": False}]
+
+
+@pytest.mark.parametrize(("path", "extension"), [(ANIMATION, "ANIM"), (CONTROLLER, ".CONTROLLER")])
+def test_search_code_accepts_explicit_unity_animation_extensions(asset_project, path, extension):
+    result = invoke(asset_project, "search_code", path=path, extensions=[extension], query="WalkFixture")
+    hit, = result["data"]
+    assert (hit["path"], hit["line"]) == (path, 4)
+    assert invoke(asset_project, "search_code", query="WalkFixture")["data"] == []
+
+
+@pytest.mark.parametrize("path", [ANIMATION, CONTROLLER])
+def test_forward_asset_references_accept_unity_animation_yaml(asset_project, path):
+    hit, = invoke(asset_project, "get_asset_references", path=path)["data"]
+    assert (hit["path"], hit["line"], hit["asset_path"]) == (path, 5, SCRIPT_PATH)
+    assert hit["status"] == "resolved_asset_guid"
+
+
+@pytest.mark.parametrize(("path", "code"), [(RAW_ANIMATION, "BINARY_FILE"), (LFS_CONTROLLER, "GIT_LFS_POINTER")])
+@pytest.mark.parametrize("tool", ["read_file", "search_code", "get_asset_references"])
+def test_unity_animation_tools_reject_non_text_assets(asset_project, path, code, tool):
+    arguments = {"query": "fixture", "extensions": [path.rpartition(".")[2]]} if tool == "search_code" else {}
+    result = asset_project.invoke(tool, path=path, **arguments)
+    assert result["error"]["code"] == code
+
+
+def test_forward_asset_reference_error_explains_supported_text_formats(asset_project):
+    result = asset_project.invoke("get_asset_references", path=PLAIN_CONTROLLER)
+    assert result["error"]["code"] == "UNSUPPORTED_SERIALIZATION"
+    assert ".anim" in result["error"]["message"] and ".controller" in result["error"]["message"]
+
+
 def test_reverse_asset_references_use_serialization_candidates(asset_project):
     rows = invoke(asset_project, "get_asset_references", path=SCRIPT_PATH, direction="reverse")["data"]
     hit, = rows
     assert (hit["path"], hit["line"], hit["confidence"]) == (STORE, 4, "serialized_candidate")
+
+
+@pytest.mark.parametrize(("source_path", "canonical", "expected"), [
+    (r"CLIENT\assets\Animations", "client/Assets/Animations", [ANIMATION]),
+    ("client/assets/animations/walk.anim", ANIMATION, [ANIMATION]),
+    ("client/Packages/com.test.local", "client/Packages/com.test.local", [CONTROLLER]),
+    (CONTROLLER, CONTROLLER, [CONTROLLER]),
+    ("client/Assets/Prefabs", "client/Assets/Prefabs", [STORE]),
+    ("client/Assets/Scripts", "client/Assets/Scripts", []),
+])
+def test_reverse_asset_references_use_explicit_source_scope(asset_project, source_path, canonical, expected):
+    result = invoke(asset_project, "get_asset_references", path=SCRIPT_PATH, direction="reverse", source_path=source_path)
+    assert [row["path"] for row in result["data"]] == expected
+    assert result["meta"]["source_path"] == canonical
+
+
+@pytest.mark.parametrize(("source_path", "code"), [
+    ("client", "PATH_NOT_ALLOWED"),
+    ("client/Docs", "PATH_NOT_ALLOWED"),
+    ("server/Other.asset", "PATH_NOT_ALLOWED"),
+    ("client/Assets/.env.local", "PATH_NOT_ALLOWED"),
+    ("client/Assets/../Packages", "PATH_OUTSIDE_PROJECT"),
+    ("client/Assets/NotTracked", "FILE_NOT_FOUND"),
+])
+def test_reverse_asset_references_reject_invalid_source_scope(asset_project, source_path, code):
+    result = asset_project.invoke("get_asset_references", path=SCRIPT_PATH, direction="reverse", source_path=source_path)
+    assert result["error"]["code"] == code
+
+
+def test_forward_asset_references_reject_source_scope(asset_project):
+    result = asset_project.invoke("get_asset_references", path=STORE, source_path="client/Assets")
+    assert result["error"]["code"] == "INVALID_ARGUMENT"
 
 
 @pytest.mark.parametrize("filename, error_code", [("raw.asset", "BINARY_FILE"), ("lfs.asset", "GIT_LFS_POINTER")])

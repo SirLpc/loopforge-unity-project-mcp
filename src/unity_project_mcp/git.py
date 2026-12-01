@@ -14,6 +14,7 @@ from .security import ensure_no_links, is_reparse, normalize_path
 
 SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.I)
 REGULAR_MODES = {b"100644", b"100755"}
+BLOB_BATCH_TARGET_BYTES = 8 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -265,7 +266,7 @@ class Git:
             if entry.size > self.limits.max_text_file_bytes:
                 raise ProjectError("FILE_TOO_LARGE", "A file exceeds the configured text size limit")
             estimate = entry.size + len(entry.oid) + 32
-            if batch and (size + estimate > 4 * 1024**2 or len(batch) >= 4096):
+            if batch and (size + estimate > BLOB_BATCH_TARGET_BYTES or len(batch) >= 4096):
                 yield from self._blob_batch(batch, size, deadline)
                 batch, size = [], 0
             batch.append(entry)
