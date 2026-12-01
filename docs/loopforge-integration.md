@@ -45,8 +45,8 @@ v0.4.2 的资产 API 支持 `PUT /api/mcp-servers` 保存项目级定义。使�
 ```
 
 1. 在项目 Chat 中选择已注册的外部 MCP。如果使用请求 API，v0.4.2 用 `mcpServerIds: ["unity-reference"]` 将 MCP 加入本轮工具目录。引用绑定此 MCP 的项目角色也会将其加入选中集合。界面入口以部署版本为准。 [选中集合与角色绑定](https://github.com/Tencent/LoopForge/blob/v0.4.2/internal/httpapi/assistant.go#L345) · [工具目录](https://github.com/Tencent/LoopForge/blob/v0.4.2/internal/httpapi/agent_tool_catalog.go#L281)
-2. 将 [Main Bot 系统提示词](main-bot-system-prompt.md) 配入承接方案分析的角色或会话指令。请 Main Bot 先调用 `get_project_info`，再用 `search_files`、`search_code` 和 `read_file` 查询 `client` 下的 Inventory、Item、Sell 等代码，之后按需查资源和 Package。
-3. 在回复中确认至少包含完整提交 SHA、真实路径和行号、已有实现、候选引用及待确认的出售规则。查看工具跟踪记录核对调用使用了 `expected_commit`。
+2. 为负责答疑、梳理需求或查 bug 的项目角色配置 Unity MCP 调用指引。先调用 `get_project_info`，再用 `search_project` 查定义、配置和测试位置。遇到具体场景或 Prefab 对象时，用 `get_unity_asset_objects` 查看组件、持久监听及显式 override。 [Main Bot 系统提示词](main-bot-system-prompt.md)
+3. 在一条新的项目 Chat 中验证两个工具都能直接调用。查看工具跟踪和回复，核对从 `get_project_info` 取得的 SHA 是否传入两项新查询，以及关键结论是否带真实路径和行号。用同一 SHA 的原始文件核对一个配置字段、一个需求的已有实现和测试入口，以及一个按钮的持久绑定。
 
 ## URL 限制与审批
 

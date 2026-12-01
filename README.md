@@ -48,12 +48,14 @@ $env:UNITY_MCP_TOKEN = .\.venv\Scripts\python.exe -c "import secrets; print(secr
 | `get_project_info` | 取得 Unity 版本、当前分支、完整提交、提交时间和授权范围 |
 | `list_directory` | 查询授权目录树，深度 1 至 3，支持 `cursor` |
 | `search_files` | 按字面路径或文件名检索，支持扩展名和 `cursor` |
-| `search_code` | 查找字面量及上下文，指定单文件时自动选格式，指定目录时默认 C# |
+| `search_project` | 按字面词定位 C# 类型声明候选、配置、测试、文档和文件路径。支持类别筛选及续页 |
+| `search_code` | 查找字面量及上下文，指定单文件时自动选格式，指定目录时默认 C#，支持续页 |
 | `read_file` | 按 1-based 闭区间读取源代码、配置、文档和 Unity 文本资源，使用 `next_line` 继续 |
 | `read_document` | 分页读取 PDF 文本、XLSX 工作表、二进制 Apple plist，使用 `meta.next_start` 继续 |
-| `find_references` | 查找 C# 标识符的文本候选，包括声明和注释 |
+| `find_references` | 查找 C# 标识符的文本候选，包括声明和注释，支持续页 |
 | `get_packages` | 读取 manifest 与锁文件，返回脱敏依赖信息 |
 | `find_asset_by_guid` | 用 GUID 查找受授权的 `.meta` 和资源路径 |
+| `get_unity_asset_objects` | 查看场景或 Prefab 的对象层级、组件、脚本、持久监听和显式 override |
 | `get_asset_references` | 查询 Unity YAML 中的正向引用和反向候选 |
 | `get_git_log` | 按权限和路径查询基线历史，默认 10 条，最多 50 条 |
 | `get_git_diff` | 使用两个完整提交 SHA 查询授权路径的有界差异 |
@@ -65,7 +67,13 @@ PDF 按 1-based 页码读取已有文本。XLSX 按 1-based 工作表行号读�
 
 调用先取 `get_project_info`，再将返回的 `commit` 作为 `expected_commit` 传给后续工具。路径使用仓库相对形式，如 `client/Assets/Scripts/InventoryManager.cs`。响应包含 `success`、`commit`、`data` 和 `meta`。`meta` 提供结果数、是否截断、下一页和耗时。失败返回 `error.code`，并设置 MCP 的 `isError`。
 
+`search_project` 和 `get_unity_asset_objects` 要求 `expected_commit`。用 `search_project` 查到名称或配置字段后，用 `read_file` 精读命中行。`kinds` 可筛选 `file`、`definition`、`config`、`test` 和 `documentation`。文本配置包含 `.asset`。`meta.skipped_files` 统计受格式或大小限制的文件。需要继续时，将 `meta.next_cursor` 传回原工具并使用相同的查询参数和 SHA。
+
+用 `get_unity_asset_objects` 先列出 `.unity` 或 `.prefab` 中序列化的对象和 Prefab 实例，再传 `object_path` 或字符串 `file_id` 读取详情，例如 `Canvas/BuyButton`。重名时按返回的 FileID 选择。GameObject 的 `active_self` 和组件的 `enabled` 表示各自序列化的状态。持久监听项给出方法与可定位的目标，空监听列表也有独立证据行。Prefab 实例详情提供直接源和显式 override，继承对象可继续读取源文件。引用条目的 `file_id_verified` 表示已在相应文本中核对锚点。
+
 代码检索、C# 引用检索和反向资产引用扫描在找到匹配后超时，且最终基线校验通过时，会返回已经验证的结果，并设置 `meta.truncated=true` 和 `meta.partial_reason="SEARCH_TIMEOUT"`。超时前未找到匹配时返回 `error.code="SEARCH_TIMEOUT"`。
+
+排序检索在首页超时时可返回已扫描的命中及 `SEARCH_TIMEOUT`，此时缩小范围重试。对已有游标的排序查询，超时返回错误并保留原游标可重试。
 
 ## 更新参考仓库
 
