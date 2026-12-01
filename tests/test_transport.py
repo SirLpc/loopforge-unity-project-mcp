@@ -319,23 +319,23 @@ def test_unpinned_info_wait_is_bounded_by_the_query_timeout(refreshing_app, monk
 
     async def scenario(call):
         loop = asyncio.get_running_loop()
-        entered, completed, finish = asyncio.Event(), asyncio.Event(), Event()
+        entered, finish = asyncio.Event(), Event()
         old = service.current.commit
-        invoke = service.invoke
+        to_thread = asyncio.to_thread
+        refresh_tasks = []
 
         def blocked_fetch(_deadline):
             loop.call_soon_threadsafe(entered.set)
             assert finish.wait(timeout=5)
             return service.current
 
-        def track_worker(*args, **kwargs):
-            try:
-                return invoke(*args, **kwargs)
-            finally:
-                loop.call_soon_threadsafe(completed.set)
+        async def track_refresh_task(function, *args, **kwargs):
+            if function == service.invoke:
+                refresh_tasks.append(asyncio.current_task())
+            return await to_thread(function, *args, **kwargs)
 
         monkeypatch.setattr(service, "fetch", blocked_fetch)
-        monkeypatch.setattr(service, "invoke", track_worker)
+        monkeypatch.setattr(asyncio, "to_thread", track_refresh_task)
         monkeypatch.setattr(service.limits, "query_timeout_seconds", 0.2)
         request = asyncio.create_task(call("get_project_info"))
         try:
@@ -345,7 +345,10 @@ def test_unpinned_info_wait_is_bounded_by_the_query_timeout(refreshing_app, monk
         finally:
             finish.set()
 
-        await asyncio.wait_for(completed.wait(), timeout=5)
+        # The coroutine publishes the worker result and clears the shared task
+        # after the thread returns. Wait for that boundary before retrying.
+        refresh_task, = refresh_tasks
+        await asyncio.wait_for(asyncio.shield(refresh_task), timeout=5)
         monkeypatch.setattr(service.limits, "query_timeout_seconds", 25)
         recovered = await asyncio.wait_for(call("get_project_info"), timeout=5)
         assert not recovered.get("isError") and recovered["structuredContent"]["commit"] == old
