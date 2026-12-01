@@ -202,6 +202,7 @@ class ObjectQuery:
         self.path = path
         self.blocks = blocks
         self.guid_cache = {}
+        self.source_cache: dict[str, tuple[dict[str, Block], str | None]] = {}
 
     def _row(self, block: Block, kind: str, line: int | None = None, **details) -> dict:
         _check_deadline()
@@ -237,11 +238,77 @@ class ObjectQuery:
         return {**reference, "status": "local_file_id", "path": self.path, "line": target.line,
                 "class_id": target.class_id, "file_id_verified": True}
 
-    def _components(self, obj: Block):
+    def _components(self, obj: Block, blocks: dict[str, Block] | None = None):
+        if blocks is None:
+            blocks = self.blocks
         for item in obj.sections.get("m_Component", ())[1:]:
             if item.item and item.key == "component":
                 if reference := _reference(item):
-                    yield item, reference, self.blocks.get(_local_id(reference))
+                    yield item, reference, blocks.get(_local_id(reference))
+
+    def _source_blocks(self, path: str) -> tuple[dict[str, Block], str | None]:
+        if path == self.path:
+            return {}, "cyclic_prefab_source"
+        if PurePosixPath(path.casefold()).suffix not in ASSET_EXTENSIONS:
+            return {}, "unsupported_serialization"
+        if path not in self.source_cache:
+            try:
+                self.source_cache[path] = (_blocks(self.project.text(self.project.entry(path))), None)
+            except ProjectError as exc:
+                if exc.code not in {"FILE_NOT_FOUND", "PATH_NOT_ALLOWED", "FILE_TOO_LARGE", "GIT_LFS_POINTER",
+                                    "BINARY_FILE", "UNSUPPORTED_SERIALIZATION", "INVALID_DATA"}:
+                    raise
+                self.source_cache[path] = ({}, exc.code.casefold())
+        return self.source_cache[path]
+
+    def _direct_source_target(self, reference: dict, source: dict | None) -> dict:
+        guid = reference.get("guid")
+        if guid in {None, ZERO_GUID}:
+            return {**reference, "status": "missing_target_guid", "file_id_verified": False}
+        target = self._target(reference)
+        if target["status"] != "resolved_asset":
+            return target
+        if source is None or guid != source.get("guid"):
+            return {**target, "status": "indirect_prefab_source"}
+        blocks, error = self._source_blocks(target["path"])
+        if error:
+            return {**target, "status": error}
+        block = blocks.get(reference["file_id"])
+        if block is None:
+            return {**target, "status": "unresolved_file_id"}
+        return {**target, "line": block.line, "class_id": block.class_id, "file_id_verified": True,
+                "status": "stripped_source_object" if block.stripped else "source_file_id"}
+
+    def _prefab_instance(self, obj: Block) -> Block | None:
+        instance = self.blocks.get(_local_id(_reference(obj.get("m_PrefabInstance"))))
+        return instance if instance and instance.class_id == 1001 else None
+
+    def _overrides(self, instance: Block, source: dict | None, targets: set[str] | None = None):
+        members = instance.sections.get("m_Modification", [])
+        index = next((i for i, member in enumerate(members) if member.key == "m_Modifications"), None)
+        if index is None:
+            return
+        for item in _items(_contents(members, index)):
+            property_member = item.get("propertyPath")
+            if property_member is None:
+                continue
+            reference = _reference(item.get("target"))
+            if targets is not None and (
+                reference is None or source is None or reference.get("guid") != source.get("guid")
+                or reference["file_id"] not in targets
+            ):
+                continue
+            target = self._direct_source_target(reference, source) if reference else {"status": "invalid_target"}
+            object_reference = _reference(item.get("objectReference"))
+            property_path = self.project._line(property_member.line, _scalar(property_member) or "", group_size=2)
+            value = _scalar(item.get("value"))
+            clipped = self.project._line(property_member.line, value, group_size=2) if value is not None else None
+            yield self._row(
+                instance, "prefab_override", property_member.line, property_path=property_path["text"], target=target,
+                value=clipped["text"] if clipped else None,
+                object_reference=self._target(object_reference) if object_reference else None,
+                truncated=property_path["truncated"] or bool(clipped and clipped["truncated"]),
+            )
 
     def _hierarchy(self, obj: Block) -> tuple[str | None, str]:
         seen = set()
@@ -275,11 +342,26 @@ class ObjectQuery:
 
     def overview(self, obj: Block) -> dict:
         if obj.class_id == 1001:
-            return self._row(obj, "prefab_instance")
+            source = _reference(obj.get("m_SourcePrefab"))
+            return self._row(obj, "prefab_instance", source_prefab=self._target(source) if source else None)
         path, hierarchy_status = self._hierarchy(obj)
-        return self._row(obj, "game_object", name=_scalar(obj.get("m_Name")), object_path=path,
-                         hierarchy_status=hierarchy_status, active_self=_flag(obj.get("m_IsActive")),
-                         stripped=obj.stripped)
+        row = self._row(obj, "game_object", name=_scalar(obj.get("m_Name")), object_path=path,
+                        hierarchy_status=hierarchy_status, active_self=_flag(obj.get("m_IsActive")),
+                        stripped=obj.stripped)
+        if instance := self._prefab_instance(obj):
+            row["prefab_instance_file_id"] = instance.file_id
+        if reference := _reference(obj.get("m_CorrespondingSourceObject")):
+            if reference["file_id"] != "0":
+                row["source_object"] = self._target(reference)
+        return row
+
+    def _event_target(self, reference: dict) -> dict:
+        target = self._target(reference)
+        if target["status"] == "local_file_id":
+            block = self.blocks[reference["file_id"]]
+            if script := _reference(block.get("m_Script")):
+                target["script"] = self._target(script)
+        return target
 
     def _events(self, block: Block, section: list[Member]):
         event_id = None
@@ -302,7 +384,7 @@ class ObjectQuery:
                 yield self._row(
                     block, "event_listener", (method or item.get("m_Target") or calls).line,
                     field=name, method_name=_scalar(method), call_state=int(state) if state in {"0", "1", "2"} else None,
-                    target=self._target(target) if target else None, event_id=event_id,
+                    target=self._event_target(target) if target else None, event_id=event_id,
                 )
 
     def _fields(self, block: Block):
@@ -319,22 +401,39 @@ class ObjectQuery:
                                 value=value["text"], truncated=value["truncated"])
 
     def details(self, obj: Block):
-        yield self.overview(obj)
-        if obj.class_id == 1:
-            for item, reference, component in self._components(obj):
-                if component is None:
-                    yield self._row(obj, "field", item.line, field="m_Component", reference=self._target(reference))
-                    continue
-                owner = _local_id(_reference(component.get("m_GameObject")))
-                if owner != obj.file_id:
-                    yield self._row(obj, "field", item.line, field="m_Component",
-                                    reference={**self._target(reference), "status": "unverified_component_owner"})
-                    continue
-                script = _reference(component.get("m_Script"))
-                yield self._row(component, "component", object_file_id=obj.file_id, class_id=component.class_id,
-                                component_type=component.name, enabled=_flag(component.get("m_Enabled")),
-                                script=self._target(script) if script else None)
-                yield from self._fields(component)
+        row = self.overview(obj)
+        if obj.class_id == 1001:
+            yield row
+            yield from self._overrides(obj, _reference(obj.get("m_SourcePrefab")))
+            return
+        instance = self._prefab_instance(obj)
+        corresponding = _reference(obj.get("m_CorrespondingSourceObject"))
+        source = _reference(instance.get("m_SourcePrefab")) if instance else None
+        if instance and corresponding and corresponding["file_id"] != "0":
+            row["source_object"] = self._direct_source_target(corresponding, source)
+        yield row
+        for item, reference, component in self._components(obj):
+            if component is None:
+                yield self._row(obj, "field", item.line, field="m_Component", reference=self._target(reference))
+                continue
+            owner = _local_id(_reference(component.get("m_GameObject")))
+            if owner != obj.file_id:
+                yield self._row(obj, "field", item.line, field="m_Component",
+                                reference={**self._target(reference), "status": "unverified_component_owner"})
+                continue
+            script = _reference(component.get("m_Script"))
+            yield self._row(component, "component", object_file_id=obj.file_id, class_id=component.class_id,
+                            component_type=component.name, enabled=_flag(component.get("m_Enabled")),
+                            script=self._target(script) if script else None)
+            yield from self._fields(component)
+        resolved = row.get("source_object")
+        if instance and resolved and resolved.get("status") == "source_file_id":
+            blocks, _ = self._source_blocks(resolved["path"])
+            source_obj = blocks[resolved["file_id"]]
+            targets = {source_obj.file_id}
+            targets.update(component.file_id for _, _, component in self._components(source_obj, blocks)
+                           if component and _local_id(_reference(component.get("m_GameObject"))) == source_obj.file_id)
+            yield from self._overrides(instance, source, targets)
 
 
 def read_asset_objects(assets: "Assets", path: str, object_path: str | None = None,

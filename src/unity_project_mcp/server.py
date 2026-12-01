@@ -229,11 +229,13 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
     async def get_unity_asset_objects(path: PathParam, expected_commit: CommitParam, object_path: PathParam | None = None,
                                       file_id: Annotated[str, Field(pattern=r"^-?[0-9]{1,20}$")] | None = None,
                                       limit: ResultLimitParam = None, cursor: CursorParam | None = None) -> CallToolResult:
-        """Read GameObjects, component bindings and persistent listeners in a text scene or Prefab.
+        """Read GameObjects, components, persistent listeners and explicit overrides in a text scene or Prefab.
 
         Pass the commit from get_project_info. List objects with neither selector. Use object_path
         such as Canvas/Button or a decimal string file_id to read details. Duplicate object paths
-        return the candidates and their IDs. Use meta.next_cursor to continue the same selection.
+        return the candidates and their IDs. Select a Prefab instance by file_id to see its overrides
+        and direct source. Follow source Prefab links for inherited objects. Results describe Git
+        serialization. Use meta.next_cursor to continue the same selection.
         """
         return await invoke("get_unity_asset_objects", path=path, expected_commit=expected_commit,
                             object_path=object_path, file_id=file_id, limit=limit, cursor=cursor)

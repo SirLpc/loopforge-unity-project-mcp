@@ -145,5 +145,113 @@ def test_component_script_fields_and_persistent_listener(object_project):
     assert clicked["line"] == PREFAB.splitlines().index("        m_MethodName: OnBuy") + 1
     assert clicked["target"]["file_id"] == "22" and clicked["target"]["path"] == PREFAB_PATH
     assert clicked["target"]["line"] == PREFAB.splitlines().index("--- !u!114 &22") + 1
+    assert clicked["target"]["script"]["path"] == SCRIPT_PATH
     empty = next(row for row in rows if row["kind"] == "field" and row["field"] == "m_OnCancel")
     assert empty["value"] == [] and empty["line"] == PREFAB.splitlines().index("      m_Calls: []") + 1
+
+
+SCENE_PATH = "client/Assets/Scenes/Shop.unity"
+SOURCE_PATH = "client/Assets/Prefabs/Source.prefab"
+OTHER_PATH = "client/Assets/Prefabs/Other.prefab"
+SOURCE_GUID = "c1" * 16
+OTHER_GUID = "c2" * 16
+DENIED_GUID = "c3" * 16
+SCENE = f"""%YAML 1.1
+--- !u!1001 &81
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: 9007199254740993, guid: {SOURCE_GUID}, type: 3}}
+      propertyPath: m_Interactable
+      value: 0
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 9007199254740993, guid: {SOURCE_GUID}, type: 3}}
+      propertyPath: visualTarget
+      value:
+      objectReference: {{fileID: -6}}
+    - target: {{fileID: 777, guid: {SOURCE_GUID}, type: 3}}
+      propertyPath: missingAnchor
+      value: 1
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 9007199254740993, guid: {OTHER_GUID}, type: 3}}
+      propertyPath: indirect
+      value: 1
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 9007199254740993, guid: {DENIED_GUID}, type: 3}}
+      propertyPath: unavailable
+      value: 1
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 9007199254740993}}
+      propertyPath: missingGuid
+      value: 1
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {SOURCE_GUID}, type: 3}}
+--- !u!1 &-6 stripped
+GameObject:
+  m_CorrespondingSourceObject: {{fileID: 8, guid: {SOURCE_GUID}, type: 3}}
+  m_PrefabInstance: {{fileID: 81}}
+"""
+SOURCE = """%YAML 1.1
+--- !u!1 &8
+GameObject:
+  m_Component:
+  - component: {fileID: 9007199254740993}
+  m_Name: SourceButton
+--- !u!114 &9007199254740993
+MonoBehaviour:
+  m_GameObject: {fileID: 8}
+  m_Interactable: 1
+"""
+
+
+@pytest.fixture
+def prefab_project(settings, reference):
+    commit_assets(reference, {
+        SCENE_PATH: SCENE,
+        SOURCE_PATH: SOURCE,
+        OTHER_PATH: SOURCE.replace("SourceButton", "OtherButton"),
+        SOURCE_PATH + ".meta": f"guid: {SOURCE_GUID}\n",
+        OTHER_PATH + ".meta": f"guid: {OTHER_GUID}\n",
+        "client/Assets/.env.hidden.prefab": SOURCE,
+        "client/Assets/.env.hidden.prefab.meta": f"guid: {DENIED_GUID}\n",
+    })
+    return Project(settings)
+
+
+def test_prefab_instance_resolves_only_the_named_source_guid(prefab_project):
+    result = inspect(prefab_project, SCENE_PATH, file_id="81")
+    assert result["success"], result
+    instance, *overrides = result["data"]
+    assert instance["source_prefab"]["path"] == SOURCE_PATH
+    override = overrides[0]
+    assert override["kind"] == "prefab_override" and override["path"] == SCENE_PATH
+    assert override["property_path"] == "m_Interactable" and override["value"] == "0"
+    assert override["line"] == SCENE.splitlines().index("      propertyPath: m_Interactable") + 1
+    assert override["target"]["path"] == SOURCE_PATH and override["target"]["file_id"] == "9007199254740993"
+    assert override["target"]["file_id_verified"] and override["target"]["line"] == 7
+    assert overrides[1]["object_reference"]["file_id"] == "-6"
+    assert overrides[1]["object_reference"]["file_id_verified"]
+
+    stripped, *related = inspect(prefab_project, SCENE_PATH, file_id="-6")["data"]
+    assert stripped["stripped"] and stripped["prefab_instance_file_id"] == "81"
+    assert stripped["source_object"]["path"] == SOURCE_PATH and stripped["source_object"]["line"] == 2
+    assert [row["property_path"] for row in related] == ["m_Interactable", "visualTarget"]
+
+
+def test_unresolved_prefab_targets_keep_the_override_source(prefab_project):
+    first = inspect(prefab_project, SCENE_PATH, file_id="81", limit=2)
+    cursor = first["meta"]["next_cursor"]
+    assert cursor
+    rest = inspect(prefab_project, SCENE_PATH, file_id="81", cursor=cursor)
+    assert first["data"] + rest["data"] == inspect(prefab_project, SCENE_PATH, file_id="81")["data"]
+    rows = {row["property_path"]: row for row in rest["data"]}
+    assert rows["missingAnchor"]["target"]["status"] == "unresolved_file_id"
+    assert rows["missingAnchor"]["target"]["path"] == SOURCE_PATH
+    assert rows["indirect"]["target"]["status"] == "indirect_prefab_source"
+    assert rows["indirect"]["target"]["path"] == OTHER_PATH and not rows["indirect"]["target"]["file_id_verified"]
+    assert rows["unavailable"]["target"]["status"] == "unresolved_guid"
+    assert "path" not in rows["unavailable"]["target"]
+    assert rows["missingGuid"]["target"]["status"] == "missing_target_guid"
+    assert all(row["line"] > 0 and row["path"] == SCENE_PATH for row in rows.values())
