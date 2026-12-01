@@ -366,23 +366,26 @@ class Project:
         return {"line": number, "text": content, "truncated": trimmed}
 
     def search_code(self, query: str, path: str | None = None, extensions: list[str] | None = None,
-                    case_sensitive: bool = False, context_lines: int = 0, limit: int | None = None) -> Page:
+                    case_sensitive: bool = False, context_lines: int = 0, limit: int | None = None,
+                    cursor: str | None = None) -> Page:
         extensions_set = suffixes(extensions) if extensions is not None else None
         if not 0 <= context_lines <= 5 or (
             extensions_set is not None and (not extensions_set or not extensions_set <= TEXT_EXTENSIONS)
         ):
             raise ProjectError("INVALID_ARGUMENT", "Use supported text extensions and at most 5 context lines")
-        return self.matches(query, path, extensions_set, case_sensitive, context_lines, limit)
+        return self.matches(query, path, extensions_set, case_sensitive, context_lines, limit, cursor=cursor)
 
-    def find_references(self, symbol: str, path: str | None = None, limit: int | None = None) -> Page:
+    def find_references(self, symbol: str, path: str | None = None, limit: int | None = None,
+                        cursor: str | None = None) -> Page:
         if not re.fullmatch(r"[^\W\d]\w{0,127}", symbol):
             raise ProjectError("INVALID_ARGUMENT", "Use a single identifier as the symbol")
-        page = self.matches(symbol, path, CSHARP_EXTENSIONS, True, 0, limit, symbol=True)
+        page = self.matches(symbol, path, CSHARP_EXTENSIONS, True, 0, limit, symbol=True, cursor=cursor)
         page.details["analysis"] = "text_candidates"
         return page
 
     def matches(self, query: str, path: str | None, extensions: frozenset[str] | None, case_sensitive: bool,
-                context: int, limit: int | None, *, symbol: bool = False, deadline: float | None = None) -> Page:
+                context: int, limit: int | None, *, symbol: bool = False, deadline: float | None = None,
+                cursor: str | None = None) -> Page:
         query, scope, limit = literal(query), self._scope(path), self._limit(limit)
         if extensions is None:
             extensions = frozenset() if scope in self.files else CSHARP_EXTENSIONS
@@ -459,7 +462,9 @@ class Project:
             if monotonic() >= deadline:
                 raise ProjectError("SEARCH_TIMEOUT", "Search exceeded its time limit")
 
-        page = self.pagination.page(rows(), limit, partial_on_timeout=True)
+        binding = ("text_references" if symbol else "text_search", scope, needle,
+                   sorted(extensions), case_sensitive, context)
+        page = self.pagination.page(rows(), limit, binding=binding, cursor=cursor, partial_on_timeout=True)
         page.truncated |= bool(skipped or clipped)
         page.details["skipped_files"] = skipped
         return page

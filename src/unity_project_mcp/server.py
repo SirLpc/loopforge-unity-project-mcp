@@ -159,14 +159,15 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
     @mcp.tool(annotations=READ_ONLY)
     async def search_code(query: QueryParam, path: PathParam | None = None, extensions: CodeExtensionsParam = None,
                           case_sensitive: bool = False, context_lines: int = 0, limit: ResultLimitParam = None,
-                          expected_commit: CommitParam | None = None) -> CallToolResult:
+                          expected_commit: CommitParam | None = None, cursor: CursorParam | None = None) -> CallToolResult:
         """Literal code search with line numbers and up to 5 surrounding lines on each side.
 
         Directory searches default to C#. Specify extensions and a focused directory for other formats.
         When targeting one file, extensions can be omitted. PDF and Excel use read_document.
+        Use meta.next_cursor to continue the same query on the same commit.
         """
         return await invoke("search_code", query=query, path=path, extensions=extensions, case_sensitive=case_sensitive,
-                            context_lines=context_lines, limit=limit, expected_commit=expected_commit)
+                            context_lines=context_lines, limit=limit, expected_commit=expected_commit, cursor=cursor)
 
     @mcp.tool(annotations=READ_ONLY)
     async def read_file(path: PathParam, start_line: int = 1, end_line: int | None = None,
@@ -191,9 +192,13 @@ def create_app(project: Project | RefreshingProject, token: str) -> ASGIApp:
 
     @mcp.tool(annotations=READ_ONLY)
     async def find_references(symbol: QueryParam, path: PathParam | None = None, limit: int | None = None,
-                              expected_commit: CommitParam | None = None) -> CallToolResult:
-        """Find occurrences of a single C# identifier, including declarations. Use search_code for qualified names."""
-        return await invoke("find_references", symbol=symbol, path=path, limit=limit, expected_commit=expected_commit)
+                              expected_commit: CommitParam | None = None, cursor: CursorParam | None = None) -> CallToolResult:
+        """Find text occurrences of a single C# identifier, including declarations.
+
+        Use search_code for qualified names. Use meta.next_cursor to continue the same query on the same commit.
+        """
+        return await invoke("find_references", symbol=symbol, path=path, limit=limit, expected_commit=expected_commit,
+                            cursor=cursor)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_packages(expected_commit: CommitParam | None = None) -> CallToolResult:

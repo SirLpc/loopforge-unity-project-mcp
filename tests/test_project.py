@@ -132,6 +132,34 @@ def test_listing_and_search_pagination(project):
     assert call(project, "search_files", query="does-not-match")["data"] == []
 
 
+def test_text_search_pages_and_binds_query(project):
+    commit = project.commit
+    symbol = "InventoryManager"
+    for tool, arguments in (
+        ("search_code", {"query": symbol}),
+        ("find_references", {"symbol": symbol}),
+    ):
+        complete = call(project, tool, expected_commit=commit, **arguments)
+        first = call(project, tool, expected_commit=commit, limit=1, **arguments)
+        cursor = first["meta"]["next_cursor"]
+        assert first["meta"]["truncated"] and cursor
+        second = call(project, tool, expected_commit=commit, cursor=cursor, **arguments)
+        assert first["data"] + second["data"] == complete["data"]
+        assert second["meta"]["next_cursor"] is None
+        assert [(row["path"], row["line"]) for row in complete["data"]] == [
+            ("client/Assets/Scripts/-Other.cs", 2),
+            ("client/Assets/Scripts/InventoryManager.cs", 2),
+        ]
+        changed_path = call(project, tool, path="client/Assets/Scripts", cursor=cursor, **arguments)
+        changed_query = call(project, tool, cursor=cursor, **{next(iter(arguments)): "Other"})
+        assert changed_path["error"]["code"] == "INVALID_CURSOR"
+        assert changed_query["error"]["code"] == "INVALID_CURSOR"
+        if tool == "search_code":
+            assert call(project, "find_references", symbol=symbol, cursor=cursor)["error"]["code"] == "INVALID_CURSOR"
+        else:
+            assert all(row["confidence"] == "text_candidate" for row in complete["data"])
+
+
 def test_code_search_is_literal_and_scoped(project):
     result = call(project, "search_code", query="-literal[1]", context_lines=1)
     assert {(row["path"], row["line"]) for row in result["data"]} == {

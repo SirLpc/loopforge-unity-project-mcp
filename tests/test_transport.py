@@ -110,9 +110,23 @@ def test_loopforge_v042_wire_shape(live_service):
         assert "200" in search_parameters["limit"]["description"]
         reverse_parameters = tools["get_asset_references"]["inputSchema"]["properties"]
         assert "Reverse only" in reverse_parameters["source_path"]["description"]
+        for name in ("search_code", "find_references"):
+            assert "cursor" in tools[name]["inputSchema"]["properties"]
+            assert "cursor" not in tools[name]["inputSchema"].get("required", [])
         result = post("tools/call", {"name": "get_project_info", "arguments": {}}, id=4).json()["result"]
         assert not result.get("isError")
-        assert json.loads(result["content"][0]["text"])["data"][0]["unity_project_path"] == "client"
+        info = json.loads(result["content"][0]["text"])
+        assert info["data"][0]["unity_project_path"] == "client"
+        arguments = {"query": "InventoryManager", "expected_commit": info["commit"], "limit": 1}
+        first = post("tools/call", {"name": "search_code", "arguments": arguments}, id=5).json()["result"]
+        cursor = json.loads(first["content"][0]["text"])["meta"]["next_cursor"]
+        assert cursor
+        second = post("tools/call", {
+            "name": "search_code", "arguments": {**arguments, "cursor": cursor},
+        }, id=6).json()["result"]
+        assert not second.get("isError")
+        data = json.loads(second["content"][0]["text"])["data"]
+        assert [(row["path"], row["line"]) for row in data] == [("client/Assets/Scripts/InventoryManager.cs", 2)]
 
 
 def test_real_mcp_client_discovers_and_calls_tools(live_service):
